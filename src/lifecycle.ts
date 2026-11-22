@@ -1,0 +1,786 @@
+import { randomBytes } from "node:crypto";
+import { createInterface } from "node:readline/promises";
+import { stdin, stdout } from "node:process";
+import { VmAgentClient, type AgentBackupResult, type AgentStatus } from "./api/agent.ts";
+import { launchMoonlight } from "./api/moonlight.ts";
+import {
+  checkTcpPort,
+  getTailscalePeers,
+  pingTailscalePeer,
+  type TailscalePeerInfo,
+} from "./api/tailscale.ts";
+import { VastClient, type VastInstance, type VastOffer } from "./api/vast.ts";
+import {
+  DEFAULT_TEMPLATE_HASH_ID,
+  type Config,
+  type Secrets,
+  type SessionState,
+} from "./config/schema.ts";
+import {
+  clearSessionState,
+  configPaths,
+  debugLog,
+  loadConfig,
+  loadSecrets,
+  loadSessionState,
+  saveConfig,
+  saveSecrets,
+  saveSessionState,
+} from "./config/store.ts";
+import { buildOnstartScript } from "./scripts/onstart.ts";
+
+export type BootStageKey =
+  | "renting"
+  | "booting"
+  | "apt"
+  | "restic_restore"
+  | "nix_sync"
+  | "ready"
+  | "moonlight";
+
+export const BOOT_STEPS: { key: BootStageKey; label: string }[] = [
+  { key: "renting", label: "Renting Offer" },
+  { key: "booting", label: "VM Booting" },
+  { key: "apt", label: "apt & Restic Init" },
+  { key: "restic_restore", label: "Restoring State" },
+  { key: "nix_sync", label: "Nix Package Sync" },
+  { key: "ready", label: "Tailscale & Sunshine Ready" },
+  { key: "moonlight", label: "Launching Moonlight" },
+];
+
+export interface BootProgress {
+  stage: BootStageKey;
+  detail: string;
+  instanceId?: number;
+  logTail?: string[];
+}
+
+const FATAL_VAST_STATES = new Set(["exited", "offline", "unknown"]);
+const SUNSHINE_PORT = 47989;
+
+function getVastBootError(inst: VastInstance): string | null {
+  const msg = inst.status_msg?.trim();
+  if (msg && /(^error:|unable to start|failed to start|cuda error|gpu error)/i.test(msg)) {
+    return msg;
+  }
+  return null;
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new Error("Cancelled"));
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener(
+      "abort",
+      () => {
+        clearTimeout(timer);
+        reject(new Error("Cancelled"));
+      },
+      { once: true },
+    );
+  });
+}
+
+export function mapAgentStage(stage: string): BootStageKey {
+  switch (stage) {
+    case "apt":
+    case "tailscale":
+    case "restic_init":
+      return "apt";
+    case "restic_restore":
+      return "restic_restore";
+    case "nix_sync":
+      return "nix_sync";
+    case "sunshine":
+    case "ready":
+      return "ready";
+    default:
+      return "booting";
+  }
+}
+
+export async function resolveTargetOffer(
+  vast: VastClient,
+  cfg: Config,
+  target: { machineId?: number; favOnly?: boolean; auto?: boolean },
+): Promise<VastOffer> {
+  if (target.machineId) {
+    const offers = await vast.getOffersForMachines([target.machineId]);
+    const match = offers.find((o) => o.machine_id === target.machineId && o.rentable);
+    if (!match) {
+      throw new Error(`Machine ${target.machineId} is currently unavailable.`);
+    }
+    return match;
+  }
+
+  if (target.favOnly || (!target.auto && cfg.favorites.length > 0)) {
+    const ids = cfg.favorites.map((f) => f.machine_id);
+    if (ids.length > 0) {
+      const offers = await vast.getOffersForMachines(ids);
+      for (const fav of cfg.favorites) {
+        const match = offers.find((o) => o.machine_id === fav.machine_id && o.rentable);
+        if (match) return match;
+      }
+      if (target.favOnly) {
+        throw new Error("None of your favorite machines are currently available.");
+      }
+    } else if (target.favOnly) {
+      throw new Error("No favorite machines configured. Add one in TUI or config.toml.");
+    }
+  }
+
+  const offers = await vast.searchOffers(cfg.filters, 20);
+  if (offers.length === 0) {
+    throw new Error("No Vast.ai offers match your saved filters.");
+  }
+  return offers[0]!;
+}
+
+export async function waitForVmReady(
+  vast: VastClient,
+  cfg: Config,
+  secrets: Secrets,
+  state: SessionState,
+  onProgress: (p: BootProgress) => void,
+  signal?: AbortSignal,
+): Promise<{ instanceId: number; host: string; agentToken: string }> {
+  const { instance_id: instanceId, agent_token: agentToken } = state;
+
+  // 1. Poll Vast.ai until actual_status === "running"
+  onProgress({ stage: "booting", detail: `Instance #${instanceId} starting...`, instanceId });
+  let instance: VastInstance | null = null;
+  let lastLoggedPoll = "";
+  const bootDeadline = Date.now() + 10 * 60_000;
+
+  while (Date.now() < bootDeadline) {
+    if (signal?.aborted) throw new Error("Cancelled");
+    instance = await vast.getInstance(instanceId);
+    if (!instance) {
+      debugLog("boot.instance_missing", { instanceId });
+      clearSessionState();
+      throw new Error(`Instance #${instanceId} no longer exists on Vast.ai.`);
+    }
+
+    const status = instance.actual_status?.toLowerCase() ?? "";
+    const curState = instance.cur_state?.toLowerCase() ?? "";
+    const intended = instance.intended_status?.toLowerCase() ?? "";
+    const statusMsg = instance.status_msg?.trim() ?? "";
+
+    const pollSnap = `${status}|${curState}|${intended}|${statusMsg}`;
+    if (pollSnap !== lastLoggedPoll) {
+      debugLog("boot.vast_poll", {
+        instanceId,
+        actual_status: instance.actual_status,
+        cur_state: instance.cur_state,
+        intended_status: instance.intended_status,
+        status_msg: instance.status_msg,
+        public_ipaddr: instance.public_ipaddr,
+      });
+      lastLoggedPoll = pollSnap;
+    }
+
+    if (status === "running") break;
+
+    const bootErr = getVastBootError(instance);
+    if (bootErr) {
+      debugLog("boot.fatal_msg", { instanceId, bootErr, actual_status: status, intended_status: intended });
+      await vast.destroyInstance(instanceId).catch(() => {});
+      clearSessionState();
+      throw new Error(`Instance #${instanceId} failed to boot (${bootErr}) and was destroyed.`);
+    }
+
+    if (FATAL_VAST_STATES.has(status)) {
+      if (intended === "stopped" && status === "exited") {
+        throw new Error(`Instance #${instanceId} is stopped.`);
+      }
+      debugLog("boot.fatal_state", { instanceId, status, intended, statusMsg });
+      await vast.destroyInstance(instanceId).catch(() => {});
+      clearSessionState();
+      throw new Error(
+        `Instance #${instanceId} entered "${status}" state (${statusMsg || "no details"}) and was destroyed.`,
+      );
+    }
+
+    const stateSummary = [
+      `actual=${status || "null"}`,
+      intended ? `intended=${intended}` : "",
+      curState ? `cur=${curState}` : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+
+    onProgress({
+      stage: "booting",
+      detail: `Instance #${instanceId}: ${stateSummary}${statusMsg ? ` · ${statusMsg}` : ""}`,
+      instanceId,
+    });
+    await sleep(3000, signal);
+  }
+
+  if (instance?.actual_status?.toLowerCase() !== "running") {
+    debugLog("boot.timeout", {
+      instanceId,
+      actual_status: instance?.actual_status,
+      cur_state: instance?.cur_state,
+      intended_status: instance?.intended_status,
+      status_msg: instance?.status_msg,
+    });
+    // Do NOT auto-destroy on timeout — KVM VMs with high RAM can legitimately take >10m to load.
+    throw new Error(
+      `Instance #${instanceId} is still loading after 10m (NOT destroyed). Check [3] Active VM or run \`vast-personal status\`.`,
+    );
+  }
+
+  // 2. Poll VM HTTP agent + Sunshine TCP 47989
+  // Probe all candidate hosts until one authenticates with this VM's unique agentToken
+  // (prevents latching onto a stale Tailscale peer IP from a previous VM).
+  onProgress({ stage: "apt", detail: "VM is running — waiting for apt & Tailscale to come online...", instanceId });
+  const readyDeadline = Date.now() + 15 * 60_000;
+  let verifiedHost = "";
+  let lastAgentLog = "";
+  let lastVastHealthCheck = Date.now();
+  let lastVastLogCheck = 0;
+  let vastLogTail: string[] = [];
+  let probeAttempt = 0;
+
+  while (Date.now() < readyDeadline) {
+    if (signal?.aborted) throw new Error("Cancelled");
+    probeAttempt++;
+
+    // Before VM agent is reachable over Tailscale, poll Vast.ai serial console logs (where cloud-init
+    // prints onstart output) so any onstart failure surfaces immediately without needing Tailscale.
+    if (!verifiedHost && Date.now() - lastVastLogCheck >= 15_000) {
+      lastVastLogCheck = Date.now();
+      const rawLogs = await vast.getInstanceLogs(instanceId, 100).catch(() => null);
+      if (rawLogs) {
+        const cleanLines = rawLogs
+          .replace(/\x1b\[[0-9;?]*[A-Za-z]|\x1b[A-Z]|\r/g, "")
+          .split("\n")
+          .map((l) => l.trim())
+          .filter(Boolean);
+        vastLogTail = cleanLines.slice(-6).map((l) => l.slice(0, 120));
+        debugLog("boot.vast_logs_tail", { instanceId, lines: vastLogTail });
+
+        const explicitErr = cleanLines.find((l) => l.includes("[vast-personal] ERROR:"));
+        if (explicitErr) {
+          const msg = `VM onstart failed: ${explicitErr.split("[vast-personal] ERROR:")[1]?.trim() || explicitErr}`;
+          debugLog("boot.console_error", { instanceId, msg, context: cleanLines.slice(-15) });
+          throw new Error(msg);
+        }
+        const scriptFail = cleanLines.find(
+          (l) =>
+            l.includes("vast-personal-onstart.sh:") &&
+            /(syntax error|command not found|No such file|Permission denied)/i.test(l),
+        );
+        if (scriptFail) {
+          const msg = `VM onstart failed: ${scriptFail}`;
+          debugLog("boot.console_error", { instanceId, msg, context: cleanLines.slice(-15) });
+          throw new Error(msg);
+        }
+        if (cleanLines.some((l) => l.includes("Failed to run module scripts-per-boot"))) {
+          const context = cleanLines
+            .filter((l) => l.includes("cloud-init") || l.includes("vast-personal"))
+            .slice(-6)
+            .join("\n");
+          const msg = `VM cloud-init onstart failed:\n${context}`;
+          debugLog("boot.console_error", { instanceId, msg, context: cleanLines.slice(-15) });
+          throw new Error(msg);
+        }
+      }
+    }
+
+    // Periodically verify Vast instance is still running during apt/restic/nix provisioning
+    if (Date.now() - lastVastHealthCheck >= 30_000) {
+      lastVastHealthCheck = Date.now();
+      const fresh = await vast.getInstance(instanceId).catch(() => null);
+      if (!fresh) {
+        clearSessionState();
+        throw new Error(`Instance #${instanceId} disappeared from Vast.ai during provisioning.`);
+      }
+      const stLower = fresh.actual_status?.toLowerCase() ?? "";
+      if (FATAL_VAST_STATES.has(stLower)) {
+        debugLog("boot.died_mid_provision", { instanceId, status: stLower, msg: fresh.status_msg });
+        throw new Error(
+          `Instance #${instanceId} stopped unexpectedly during provisioning (${stLower}: ${fresh.status_msg || "no details"}).`,
+        );
+      }
+    }
+
+    const candidates: string[] = [];
+    let tsOnlineCount = 0;
+    let tsTotalCount = 0;
+    if (verifiedHost) {
+      candidates.push(verifiedHost);
+    } else {
+      if (cfg.host_override) candidates.push(cfg.host_override);
+      if (state.agent_host) candidates.push(state.agent_host);
+      if (secrets.TS_AUTHKEY) {
+        const peers = await getTailscalePeers(cfg.hostname, cfg.paths.tailscale);
+        tsTotalCount = peers.length;
+        for (const p of peers) {
+          if (p.online && p.ip) {
+            tsOnlineCount++;
+            candidates.push(p.ip);
+          }
+        }
+      } else if (instance.public_ipaddr) {
+        candidates.push(instance.public_ipaddr);
+      }
+    }
+
+    const uniqueCandidates = [...new Set(candidates)];
+    if (uniqueCandidates.length === 0) {
+      onProgress({
+        stage: "apt",
+        detail: secrets.TS_AUTHKEY
+          ? `Waiting for Tailscale peer "${cfg.hostname}" (${tsOnlineCount}/${tsTotalCount} online, check #${probeAttempt}) — apt & tailscale installing on VM`
+          : `Waiting for VM network address (check #${probeAttempt})...`,
+        instanceId,
+        logTail: vastLogTail.length > 0 ? vastLogTail : undefined,
+      });
+    }
+
+    let gotStatus = false;
+    let lastProbeErr = "";
+    for (const host of uniqueCandidates) {
+      const agent = new VmAgentClient(host, cfg.agent_port, agentToken);
+      try {
+        const st = await agent.getStatus(2500);
+        gotStatus = true;
+        if (!verifiedHost) {
+          verifiedHost = host;
+          saveSessionState({ ...state, agent_host: verifiedHost });
+          debugLog("boot.agent_verified", { instanceId, host: verifiedHost });
+        }
+        const snap = `${st.stage}|${st.sunshine_ready}|${st.error ?? ""}`;
+        if (snap !== lastAgentLog) {
+          debugLog("boot.agent_status", { instanceId, host: verifiedHost, status: st });
+          lastAgentLog = snap;
+        }
+        if (st.stage === "error") {
+          const tail = st.log_tail?.slice(-3).join(" | ");
+          throw new Error(`VM onstart failed: ${st.error || "unknown error"}${tail ? ` — ${tail}` : ""}`);
+        }
+        const mapped = mapAgentStage(st.stage);
+        onProgress({
+          stage: mapped,
+          detail: `VM stage: ${st.stage} · agent ${verifiedHost}:${cfg.agent_port} · Sunshine: ${st.sunshine_ready ? "listening" : "starting"}`,
+          instanceId,
+          logTail: st.log_tail,
+        });
+
+        if (st.stage === "ready" && st.sunshine_ready) {
+          const reachable = await checkTcpPort(verifiedHost, SUNSHINE_PORT, 2000);
+          debugLog("boot.sunshine_tcp", { instanceId, host: verifiedHost, port: SUNSHINE_PORT, reachable });
+          if (reachable) {
+            onProgress({
+              stage: "moonlight",
+              detail: `Sunshine ready on ${verifiedHost}:${SUNSHINE_PORT}`,
+              instanceId,
+              logTail: st.log_tail,
+            });
+            return { instanceId, host: verifiedHost, agentToken };
+          }
+          onProgress({
+            stage: "ready",
+            detail: `Sunshine listening locally on VM — verifying tunnel to ${verifiedHost}:${SUNSHINE_PORT}...`,
+            instanceId,
+            logTail: st.log_tail,
+          });
+        }
+        break;
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith("VM onstart failed:")) {
+          throw err;
+        }
+        const errMsg = err instanceof Error ? err.message : String(err);
+        lastProbeErr = `${host}: ${errMsg}`;
+        if (`${host}:${errMsg}` !== lastAgentLog) {
+          debugLog("boot.agent_probe_miss", { instanceId, host, error: errMsg });
+          lastAgentLog = `${host}:${errMsg}`;
+        }
+      }
+    }
+
+    if (!gotStatus && uniqueCandidates.length > 0) {
+      onProgress({
+        stage: "apt",
+        detail: `Probing VM agent (${uniqueCandidates.join(", ")}:${cfg.agent_port}, try #${probeAttempt}) — ${lastProbeErr || "waiting for response"}`,
+        instanceId,
+        logTail: vastLogTail.length > 0 ? vastLogTail : undefined,
+      });
+    }
+
+    await sleep(3000, signal);
+  }
+
+  throw new Error(
+    `Timed out waiting for Sunshine on ${verifiedHost || cfg.hostname}:${SUNSHINE_PORT} (VM NOT destroyed — check [3] Active VM).`,
+  );
+}
+
+export async function provisionAndBoot(
+  vast: VastClient,
+  cfg: Config,
+  secrets: Secrets,
+  offer: VastOffer,
+  onProgress: (p: BootProgress) => void,
+  signal?: AbortSignal,
+): Promise<{ instanceId: number; host: string; agentToken: string }> {
+  // Never overwrite state.json while an existing VM is still alive (would lose its agent_token!)
+  const existingState = loadSessionState();
+  if (existingState) {
+    const alive = await vast.getInstance(existingState.instance_id).catch(() => null);
+    if (alive) {
+      throw new Error(
+        `Instance #${existingState.instance_id} is still active. Back up & destroy it before renting another VM.`,
+      );
+    }
+    clearSessionState();
+  }
+
+  onProgress({
+    stage: "renting",
+    detail: `Offer #${offer.id} (m:${offer.machine_id} · ${offer.gpu_name} · $${offer.dph_total.toFixed(2)}/hr)`,
+  });
+
+  const agentToken = randomBytes(32).toString("hex");
+  const onstart = buildOnstartScript({
+    hostname: cfg.hostname,
+    agentPort: cfg.agent_port,
+  });
+
+  const env: Record<string, string> = {
+    TS_AUTHKEY: secrets.TS_AUTHKEY,
+    AWS_ACCESS_KEY_ID: secrets.AWS_ACCESS_KEY_ID,
+    AWS_SECRET_ACCESS_KEY: secrets.AWS_SECRET_ACCESS_KEY,
+    RESTIC_REPOSITORY: secrets.RESTIC_REPOSITORY,
+    RESTIC_PASSWORD: secrets.RESTIC_PASSWORD,
+    VAST_PERSONAL_AGENT_TOKEN: agentToken,
+    VAST_PERSONAL_AGENT_PORT: String(cfg.agent_port),
+    VAST_PERSONAL_HOSTNAME: cfg.hostname,
+  };
+
+  const instanceId = await vast.rentOffer(offer.id, {
+    templateHashId: cfg.template_hash_id,
+    diskGb: cfg.disk_gb,
+    env,
+    onstart,
+    label: "vast-personal",
+  });
+
+  const state: SessionState = {
+    instance_id: instanceId,
+    machine_id: offer.machine_id,
+    agent_token: agentToken,
+    started_at: new Date().toISOString(),
+  };
+  saveSessionState(state);
+
+  return await waitForVmReady(vast, cfg, secrets, state, onProgress, signal);
+}
+
+export type ExistingSession =
+  | { kind: "none" }
+  | { kind: "booting"; state: SessionState; instance: VastInstance }
+  | { kind: "ready"; state: SessionState; instance: VastInstance; host: string; stopped: boolean };
+
+export async function inspectExistingSession(
+  vast: VastClient,
+  cfg: Config,
+): Promise<ExistingSession> {
+  const state = loadSessionState();
+  if (!state) return { kind: "none" };
+
+  const instance = await vast.getInstance(state.instance_id).catch(() => null);
+  if (!instance) {
+    clearSessionState();
+    return { kind: "none" };
+  }
+
+  const host = await resolveVmHost(cfg, state, instance);
+  const actual = instance.actual_status?.toLowerCase() ?? "";
+  if (
+    instance.intended_status?.toLowerCase() === "stopped" &&
+    (actual === "exited" || actual === "stopped") &&
+    !getVastBootError(instance)
+  ) {
+    return { kind: "ready", state, instance, host, stopped: true };
+  }
+
+  if (instance.actual_status?.toLowerCase() === "running") {
+    const agent = new VmAgentClient(host, cfg.agent_port, state.agent_token);
+    const st = await agent.getStatus(2000).catch(() => null);
+    if (st && st.stage === "ready" && st.sunshine_ready) {
+      return { kind: "ready", state, instance, host, stopped: false };
+    }
+  }
+
+  return { kind: "booting", state, instance };
+}
+
+export async function findActiveInstance(vast: VastClient): Promise<{
+  instance: VastInstance | null;
+  state: SessionState | null;
+}> {
+  const state = loadSessionState();
+  if (state) {
+    const inst = await vast.getInstance(state.instance_id).catch(() => null);
+    if (inst) return { instance: inst, state };
+  }
+  const list = await vast.listInstances();
+  const tagged = list.find((i) => i.label === "vast-personal") ?? null;
+  const matchingState = tagged && state && state.instance_id === tagged.id ? state : null;
+  return { instance: tagged, state: matchingState };
+}
+
+export async function resolveVmHost(
+  cfg: Config,
+  state: SessionState | null,
+  instance: VastInstance | null,
+): Promise<string> {
+  if (cfg.host_override) return cfg.host_override;
+  if (state?.agent_host) return state.agent_host;
+  const peers = await getTailscalePeers(cfg.hostname, cfg.paths.tailscale);
+  if (state?.agent_token) {
+    for (const p of peers) {
+      if (!p.online || !p.ip) continue;
+      const ok = await new VmAgentClient(p.ip, cfg.agent_port, state.agent_token)
+        .getStatus(1500)
+        .then(() => true)
+        .catch(() => false);
+      if (ok) {
+        saveSessionState({ ...state, agent_host: p.ip });
+        return p.ip;
+      }
+    }
+  }
+  const firstOnline = peers.find((p) => p.online && p.ip);
+  if (firstOnline?.ip) return firstOnline.ip;
+  return instance?.public_ipaddr || cfg.hostname;
+}
+
+export async function backupActiveVm(vast: VastClient, cfg: Config): Promise<AgentBackupResult> {
+  const { instance, state } = await findActiveInstance(vast);
+  if (!instance) {
+    throw new Error("No active Vast.ai instance found.");
+  }
+  if (!state?.agent_token) {
+    throw new Error("Missing local agent token in state.json; cannot authenticate to VM agent.");
+  }
+  const host = await resolveVmHost(cfg, state, instance);
+  const agent = new VmAgentClient(host, cfg.agent_port, state.agent_token);
+  return await agent.runBackup();
+}
+
+export async function downActiveVm(
+  vast: VastClient,
+  cfg: Config,
+  opts: { force?: boolean; onLog?: (msg: string) => void } = {},
+): Promise<{ instanceId: number; backedUp: boolean }> {
+  const log = opts.onLog ?? (() => {});
+  const { instance, state } = await findActiveInstance(vast);
+  const instanceId = instance?.id ?? state?.instance_id;
+  if (!instanceId) {
+    throw new Error("No active Vast.ai instance found.");
+  }
+
+  let backedUp = false;
+  if (!opts.force) {
+    log(`Running restic backup on instance #${instanceId}...`);
+    try {
+      const res = await backupActiveVm(vast, cfg);
+      if (!res.ok) {
+        throw new Error(
+          `Backup failed (exit ${res.exit_code}). Aborting destroy (use --force to override).\n${res.output}`,
+        );
+      }
+      backedUp = true;
+      log("Backup succeeded.");
+    } catch (err) {
+      if (err instanceof Error && err.message.includes("Aborting destroy")) throw err;
+      throw new Error(
+        `Backup failed: ${err instanceof Error ? err.message : String(err)}. Aborting destroy (use --force to override).`,
+      );
+    }
+  } else {
+    log("Skipping backup (--force).");
+  }
+
+  log(`Destroying instance #${instanceId}...`);
+  await vast.destroyInstance(instanceId);
+  clearSessionState();
+  log(`Instance #${instanceId} destroyed.`);
+  return { instanceId, backedUp };
+}
+
+export interface ActiveStatusInfo {
+  instance: VastInstance | null;
+  state: SessionState | null;
+  host: string;
+  peer: TailscalePeerInfo | null;
+  pingMs: number | null;
+  agent: AgentStatus | null;
+  uptimeSeconds: number;
+  estimatedCost: number;
+}
+
+export async function getActiveStatus(vast: VastClient, cfg: Config): Promise<ActiveStatusInfo> {
+  const { instance, state } = await findActiveInstance(vast);
+  const peers = await getTailscalePeers(cfg.hostname, cfg.paths.tailscale);
+  const host = await resolveVmHost(cfg, state, instance);
+  const peer = peers.find((p) => p.ip === host) ?? peers[0] ?? null;
+
+  let pingMs: number | null = null;
+  if (peer?.online) {
+    pingMs = await pingTailscalePeer(peer.ip || cfg.hostname, cfg.paths.tailscale);
+  }
+
+  let agent: AgentStatus | null = null;
+  if (instance && state?.agent_token) {
+    const client = new VmAgentClient(host, cfg.agent_port, state.agent_token);
+    agent = await client.getStatus(2000).catch(() => null);
+  }
+
+  const startMs = instance?.start_date
+    ? instance.start_date * 1000
+    : state?.started_at
+      ? Date.parse(state.started_at)
+      : Date.now();
+  const uptimeSeconds = instance ? Math.max(0, Math.floor((Date.now() - startMs) / 1000)) : 0;
+  const estimatedCost = instance ? (uptimeSeconds / 3600) * (instance.dph_total || 0) : 0;
+
+  return { instance, state, host, peer, pingMs, agent, uptimeSeconds, estimatedCost };
+}
+
+export async function connectMoonlight(
+  vast: VastClient,
+  cfg: Config,
+  hostOverride?: string,
+): Promise<{ exitCode: number; elapsedMs: number }> {
+  let host = hostOverride;
+  if (!host) {
+    const { instance, state } = await findActiveInstance(vast);
+    if (!instance) throw new Error("No active Vast.ai instance found.");
+    if (instance.actual_status?.toLowerCase() !== "running") {
+      throw new Error(
+        `Instance #${instance.id} is not running yet (status: ${instance.actual_status || "starting"}).`,
+      );
+    }
+    host = await resolveVmHost(cfg, state, instance);
+  }
+  const reachable = await checkTcpPort(host, SUNSHINE_PORT, 2500);
+  if (!reachable) {
+    throw new Error(
+      `Sunshine is not reachable yet on ${host}:${SUNSHINE_PORT}. Wait until provisioning finishes.`,
+    );
+  }
+  const startedAt = Date.now();
+  const exitCode = await launchMoonlight(host, "Desktop", cfg.paths.moonlight);
+  return { exitCode, elapsedMs: Date.now() - startedAt };
+}
+
+export async function runInitWizard(): Promise<void> {
+  const existingCfg = loadConfig();
+  let existingSecrets: Partial<Secrets> = {};
+  try {
+    existingSecrets = loadSecrets();
+  } catch {
+    // Fresh init
+  }
+
+  const rl = createInterface({ input: stdin, output: stdout });
+  const ask = async (label: string, fallback = "", secret = false): Promise<string> => {
+    const hint = fallback ? (secret ? " [****]" : ` [${fallback}]`) : "";
+    const ans = (await rl.question(`${label}${hint}: `)).trim();
+    return ans || fallback;
+  };
+
+  console.log(`\nvast-personal setup (${configPaths().dir})\n`);
+  try {
+    const VAST_API_KEY = await ask("Vast.ai API key", existingSecrets.VAST_API_KEY ?? "", true);
+    const TS_AUTHKEY = await ask(
+      "Tailscale Reusable + Ephemeral auth key (optional if using host_override)",
+      existingSecrets.TS_AUTHKEY ?? "",
+      true,
+    );
+    const AWS_ACCESS_KEY_ID = await ask(
+      "Cloudflare R2 Access Key ID",
+      existingSecrets.AWS_ACCESS_KEY_ID ?? "",
+      true,
+    );
+    const AWS_SECRET_ACCESS_KEY = await ask(
+      "Cloudflare R2 Secret Access Key",
+      existingSecrets.AWS_SECRET_ACCESS_KEY ?? "",
+      true,
+    );
+    const RESTIC_REPOSITORY = await ask(
+      "Restic repository (e.g. s3:https://<account>.r2.cloudflarestorage.com/<bucket>)",
+      existingSecrets.RESTIC_REPOSITORY ?? "",
+    );
+    const RESTIC_PASSWORD = await ask(
+      "Restic repo password",
+      existingSecrets.RESTIC_PASSWORD ?? "",
+      true,
+    );
+
+    const country = await ask(
+      "Default country/continent filter (e.g. EU, NA, FR,DE — blank for any)",
+      existingCfg.filters.country,
+    );
+    const gpu = await ask("Default GPU filter (blank for any)", existingCfg.filters.gpu);
+    const maxDph = Number(await ask("Max $/hr", String(existingCfg.filters.max_dph))) || 1.5;
+    const minDisk = Number(await ask("VM disk size GB", String(existingCfg.disk_gb))) || 80;
+    const maxDownTb =
+      Number(await ask("Max download $/TB", String(existingCfg.filters.max_down_tb))) || 10;
+    const maxUpTb =
+      Number(await ask("Max upload $/TB", String(existingCfg.filters.max_up_tb))) || 10;
+    const moonlightPath = await ask(
+      "Moonlight binary override (blank for auto)",
+      existingCfg.paths.moonlight ?? "",
+    );
+    const tailscalePath = await ask(
+      "Tailscale binary override (blank for auto)",
+      existingCfg.paths.tailscale ?? "",
+    );
+
+    saveSecrets({
+      VAST_API_KEY,
+      TS_AUTHKEY,
+      AWS_ACCESS_KEY_ID,
+      AWS_SECRET_ACCESS_KEY,
+      RESTIC_REPOSITORY,
+      RESTIC_PASSWORD,
+    });
+
+    saveConfig({
+      ...existingCfg,
+      template_hash_id: existingCfg.template_hash_id || DEFAULT_TEMPLATE_HASH_ID,
+      disk_gb: minDisk,
+      paths: {
+        ...(moonlightPath ? { moonlight: moonlightPath } : {}),
+        ...(tailscalePath ? { tailscale: tailscalePath } : {}),
+      },
+      filters: {
+        ...existingCfg.filters,
+        country,
+        gpu,
+        min_disk: minDisk,
+        max_dph: maxDph,
+        max_down_tb: maxDownTb,
+        max_up_tb: maxUpTb,
+      },
+    });
+
+    console.log(`\nSaved config to ${configPaths().configFile} and secrets to ${configPaths().envFile}`);
+  } finally {
+    rl.close();
+  }
+}
+
+export function formatDuration(seconds: number): string {
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  const s = seconds % 60;
+  return h > 0 ? `${h}h ${m}m ${s}s` : `${m}m ${s}s`;
+}
