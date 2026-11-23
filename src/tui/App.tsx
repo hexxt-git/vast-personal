@@ -248,6 +248,8 @@ export function App({ vast, initialConfig, secrets }: Props) {
       }
       const k = input.toLowerCase();
       if (k === "y") {
+        // Vast rejects a disk larger than the machine offers.
+        if (cfg.disk_gb > overlay.offer.disk_space) return;
         handleLaunch(overlay.offer);
       } else if (k === "d") {
         setDiskDraft(String(cfg.disk_gb));
@@ -329,6 +331,12 @@ export function App({ vast, initialConfig, secrets }: Props) {
             <Text>
               Disk: <Text bold>{cfg.disk_gb} GB</Text> ({Math.round(overlay.offer.disk_bw)} MB/s) · Hostname: {cfg.hostname}
             </Text>
+            {cfg.disk_gb > overlay.offer.disk_space && (
+              <Text color="red" bold>
+                This machine only has {Math.floor(overlay.offer.disk_space)} GB of disk. Press [d] to lower the disk size
+                (it must still fit your restored data).
+              </Text>
+            )}
             {overlay.credit === undefined ? (
               <Text color="gray">Credit: checking...</Text>
             ) : overlay.credit === null ? (

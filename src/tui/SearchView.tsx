@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { Box, Text, useInput } from "ink";
 import { costPerTb, type VastClient, type VastOffer } from "../api/vast.ts";
 import type { SearchFilters } from "../config/schema.ts";
+import { searchWithNearMisses, type RankedOffer } from "../search.ts";
 
 type SortKey = "dph" | "bw" | "vram" | "disk";
 const SORT_KEYS: SortKey[] = ["dph", "bw", "vram", "disk"];
@@ -33,7 +34,8 @@ export function SearchView({
   maxRows = 14,
   active,
 }: Props) {
-  const [offers, setOffers] = useState<VastOffer[]>([]);
+  const [offers, setOffers] = useState<RankedOffer[]>([]);
+  const [showNear, setShowNear] = useState(true);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState(0);
@@ -50,8 +52,7 @@ export function SearchView({
     setLoading(true);
     setError(null);
     try {
-      const rows = await vast.searchOffers(filters, 40);
-      setOffers(rows);
+      setOffers(await searchWithNearMisses(vast, filters, 40));
       setSelected(0);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -65,8 +66,8 @@ export function SearchView({
   }, [fetchOffers]);
 
   const sorted = useMemo(() => {
-    const copy = [...offers];
-    copy.sort((a, b) => {
+    const copy = offers.filter((r) => showNear || r.misses.length === 0);
+    copy.sort(({ offer: a }, { offer: b }) => {
       if (sortBy === "dph") return a.dph_total - b.dph_total;
       if (sortBy === "bw") {
         return a.inet_down_cost + a.inet_up_cost - (b.inet_down_cost + b.inet_up_cost);
@@ -75,7 +76,8 @@ export function SearchView({
       return b.disk_bw - a.disk_bw;
     });
     return copy;
-  }, [offers, sortBy]);
+  }, [offers, sortBy, showNear]);
+  const nearCount = offers.filter((r) => r.misses.length > 0).length;
 
   useInput(
     (input, key) => {
@@ -121,8 +123,11 @@ export function SearchView({
         setEditing("min_disk");
       } else if (input === "v") {
         onUpdateFilters({ ...filters, verified: !filters.verified });
+      } else if (input === "n") {
+        setShowNear((v) => !v);
+        setSelected(0);
       } else if (key.return && sorted[selected]) {
-        onLaunch(sorted[selected]!);
+        onLaunch(sorted[selected]!.offer);
       }
     },
     { isActive: active },
@@ -144,7 +149,12 @@ export function SearchView({
         </Text>
       </Box>
       <Text color="gray">
-        [Enter] Launch [s] Sort [c] Country [g] GPU [p] Max$/hr [d] Disk [v] Verified [r] Refresh
+        [Enter] Launch [s] Sort [c] Country [g] GPU [p] Max$/hr [d] Disk [v] Verified [n] Near misses [r] Refresh
+      </Text>
+      <Text color="gray">
+        <Text color="yellow">Yellow</Text> = near miss: just outside one target (≤20% over price, ≤20% less disk, ≤25%
+        over bandwidth, or unverified) ·{" "}
+        {showNear ? `${nearCount} shown` : `${nearCount} hidden`}
       </Text>
 
       {editing && (
@@ -164,7 +174,9 @@ export function SearchView({
       {loading && <Text color="yellow">Searching Vast.ai...</Text>}
 
       {!loading && sorted.length === 0 && !error && (
-        <Text color="gray">No VM-enabled offers match your filters.</Text>
+        <Text color="gray">
+          No VM-enabled offers match your filters{!showNear && nearCount ? ` (${nearCount} near misses hidden, [n])` : ""}.
+        </Text>
       )}
 
       {visible.length > 0 && (
@@ -199,8 +211,11 @@ export function SearchView({
             <Box width={12}>
               <Text color="gray">DISK MB/s</Text>
             </Box>
+            <Box width={18}>
+              <Text color="gray">MISSES</Text>
+            </Box>
           </Box>
-          {visible.map((o, idx) => {
+          {visible.map(({ offer: o, misses }, idx) => {
             const realIdx = visibleStart + idx;
             const isSel = realIdx === selected;
             const star = recentIds.has(o.machine_id) ? "↺" : " ";
@@ -209,7 +224,7 @@ export function SearchView({
             const dph = `$${o.dph_total.toFixed(2)}`;
             const bw = `$${costPerTb(o.inet_down_cost).toFixed(1)} / $${costPerTb(o.inet_up_cost).toFixed(1)}`;
             const disk = `${Math.round(o.disk_bw)}`;
-            const rowColor = isSel ? "cyan" : undefined;
+            const rowColor = isSel ? "cyan" : misses.length ? "yellow" : undefined;
             return (
               <Box key={o.id} width="100%">
                 <Box width={4}>
@@ -250,6 +265,11 @@ export function SearchView({
                 <Box width={12}>
                   <Text color={rowColor} bold={isSel}>
                     {disk}
+                  </Text>
+                </Box>
+                <Box width={18}>
+                  <Text color="yellow" bold={isSel} wrap="truncate-end">
+                    {misses.join(", ")}
                   </Text>
                 </Box>
               </Box>

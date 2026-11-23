@@ -42,6 +42,7 @@ import {
 import { forgetRecentMachine, loadRecentMachines, recordRecentMachine } from "../src/config/recents.ts";
 import { repoConfigKey } from "../src/doctor.ts";
 import { nextSyncText, parseResticTime, runRow, vmToLocalMs } from "../src/syncView.ts";
+import { classifyOffers, missReasons, relaxedFilters } from "../src/search.ts";
 import {
   clearSessionState,
   configPaths,
@@ -890,5 +891,54 @@ exit 0
     } finally {
       server.kill();
     }
+  });
+});
+
+describe("search near misses", () => {
+  const f = { country: "FR", gpu: "", min_disk: 80, verified: true, max_dph: 0.3, max_down_tb: 10, max_up_tb: 10 };
+  const offer = (o: Partial<VastOffer>) =>
+    ({ id: 1, dph_total: 0.25, disk_space: 100, inet_down_cost: 0.005, inet_up_cost: 0.005, verified: true, ...o, machine_id: o.machine_id ?? o.id ?? 1 }) as VastOffer;
+
+  test("relaxed filters widen numeric targets only", () => {
+    const r = relaxedFilters(f);
+    expect(r.max_dph).toBeCloseTo(0.36);
+    expect(r.min_disk).toBe(64);
+    expect(r.max_down_tb).toBe(12.5);
+    expect(r.verified).toBe(true);
+    expect(r.country).toBe("FR");
+  });
+
+  test("keeps matches and single misses, infers unverified from the query it came from", () => {
+    const strict = [offer({ id: 1 })];
+    const relaxed = [
+      offer({ id: 1 }),
+      offer({ id: 2, dph_total: 0.33 }),
+      offer({ id: 3, disk_space: 70 }),
+      offer({ id: 5, inet_up_cost: 0.012 }),
+    ];
+    const relaxedUnverified = [
+      ...relaxed,
+      offer({ id: 4 }),
+      offer({ id: 6, dph_total: 0.33 }),
+    ];
+    const ranked = classifyOffers(strict, relaxed, relaxedUnverified, f);
+    expect(ranked.map((r) => [r.offer.id, r.misses])).toEqual([
+      [1, []],
+      [2, ["+$0.03/hr"]],
+      [3, ["disk 70G"]],
+      [5, ["up $12.0/TB"]],
+      [4, ["unverified"]],
+    ]);
+    // Without the verified requirement nothing is "unverified".
+    expect(classifyOffers([], [offer({ id: 4 })], [], { ...f, verified: false })[0]!.misses).toEqual([]);
+    expect(missReasons(offer({ dph_total: 0.3 }), f)).toEqual([]);
+    // Same machine under different offer ids: the matching (then cheaper) entry wins.
+    const dedup = classifyOffers(
+      [offer({ id: 10, machine_id: 7, dph_total: 0.29 })],
+      [offer({ id: 11, machine_id: 7, dph_total: 0.32 }), offer({ id: 12, machine_id: 8, dph_total: 0.35 }), offer({ id: 13, machine_id: 8, dph_total: 0.31 })],
+      [],
+      f,
+    );
+    expect(dedup.map((r) => [r.offer.machine_id, r.offer.id])).toEqual([[7, 10], [8, 13]]);
   });
 });
