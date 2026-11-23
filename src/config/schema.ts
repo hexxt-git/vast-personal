@@ -2,11 +2,6 @@ import { z } from "zod";
 
 export const DEFAULT_TEMPLATE_HASH_ID = "f9bb9652ab48da78a288dc982035ccb4";
 
-export const FavoriteSchema = z.object({
-  machine_id: z.number().int().positive(),
-  label: z.string().default(""),
-});
-
 export const SearchFiltersSchema = z.object({
   country: z.string().default("FR"),
   gpu: z.string().default(""),
@@ -31,7 +26,6 @@ export const ConfigSchema = z.object({
   teardown_seconds: z.number().int().min(0).default(60),
   paths: PathsSchema.default({}),
   filters: SearchFiltersSchema.default({}),
-  favorites: z.array(FavoriteSchema).default([]),
 });
 
 export const SecretsSchema = z.object({
@@ -50,9 +44,10 @@ export const SessionStateSchema = z.object({
   agent_host: z.string().optional(),
   started_at: z.string(),
   provisioned: z.boolean().optional(),
+  /** Vast account credit just before renting. */
+  credit_at_start: z.number().optional(),
 });
 
-export type Favorite = z.infer<typeof FavoriteSchema>;
 export type SearchFilters = z.infer<typeof SearchFiltersSchema>;
 export type Config = z.infer<typeof ConfigSchema>;
 export type Secrets = z.infer<typeof SecretsSchema>;

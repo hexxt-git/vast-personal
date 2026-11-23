@@ -14,7 +14,8 @@ import {
   pingTailscalePeer,
   type TailscalePeerInfo,
 } from "./api/tailscale.ts";
-import { VastClient, type VastInstance, type VastOffer } from "./api/vast.ts";
+import { VastClient, type VastAccount, type VastInstance, type VastOffer } from "./api/vast.ts";
+import { billedSpend, currentBurn, moneySummary, type Burn, type MoneySummary } from "./billing.ts";
 import {
   DEFAULT_TEMPLATE_HASH_ID,
   type Config,
@@ -33,6 +34,7 @@ import {
   saveSessionState,
 } from "./config/store.ts";
 import { openUrl } from "./platform.ts";
+import { loadRecentMachines, recordRecentMachine } from "./config/recents.ts";
 import { publishVmHelper } from "./api/assets.ts";
 import { buildOnstartScript } from "./scripts/onstart.ts";
 
@@ -162,10 +164,14 @@ export function mapAgentStage(stage: string): BootStageKey {
   }
 }
 
+/**
+ * `machineId` pins a machine; `recentOnly` restricts to recently used machines. By default a
+ * recent machine within the saved max $/hr wins, else the cheapest offer matching the filters.
+ */
 export async function resolveTargetOffer(
   vast: VastClient,
   cfg: Config,
-  target: { machineId?: number; favOnly?: boolean; auto?: boolean },
+  target: { machineId?: number; recentOnly?: boolean; auto?: boolean },
 ): Promise<VastOffer> {
   if (target.machineId) {
     const offers = await vast.getOffersForMachines([target.machineId]);
@@ -176,19 +182,23 @@ export async function resolveTargetOffer(
     return match;
   }
 
-  if (target.favOnly || (!target.auto && cfg.favorites.length > 0)) {
-    const ids = cfg.favorites.map((f) => f.machine_id);
-    if (ids.length > 0) {
-      const offers = await vast.getOffersForMachines(ids);
-      for (const fav of cfg.favorites) {
-        const match = offers.find((o) => o.machine_id === fav.machine_id && o.rentable);
+  if (!target.auto) {
+    const recents = loadRecentMachines();
+    if (recents.length > 0) {
+      const offers = await vast.getOffersForMachines(recents.map((r) => r.machine_id));
+      for (const r of recents) {
+        const match = offers.find(
+          (o) =>
+            o.machine_id === r.machine_id &&
+            o.rentable &&
+            (target.recentOnly || o.dph_total <= cfg.filters.max_dph) &&
+            o.disk_space >= cfg.disk_gb,
+        );
         if (match) return match;
       }
-      if (target.favOnly) {
-        throw new Error("None of your favorite machines are currently available.");
-      }
-    } else if (target.favOnly) {
-      throw new Error("No favorite machines configured. Add one in TUI or config.toml.");
+      if (target.recentOnly) throw new Error("None of your recent machines are currently available.");
+    } else if (target.recentOnly) {
+      throw new Error("No recent machines yet; rent one via search first.");
     }
   }
 
@@ -532,6 +542,7 @@ export async function provisionAndBoot(
   const helperUrl = await publishVmHelper(secrets);
   if (signal?.aborted) throw new Error("Cancelled");
 
+  const creditAtStart = await getCredit(vast);
   const agentToken = randomBytes(32).toString("hex");
   const onstart = buildOnstartScript({
     hostname: cfg.hostname,
@@ -557,16 +568,32 @@ export async function provisionAndBoot(
     onstart,
     label: "vast-personal",
   });
+  try {
+    recordRecentMachine(offer);
+  } catch (err) {
+    debugLog("recents.write_error", { error: errMessage(err) });
+  }
 
   const state: SessionState = {
     instance_id: instanceId,
     machine_id: offer.machine_id,
     agent_token: agentToken,
     started_at: new Date().toISOString(),
+    ...(creditAtStart != null ? { credit_at_start: creditAtStart } : {}),
   };
   saveSessionState(state);
 
   return await waitForVmReady(vast, cfg, secrets, state, onProgress, signal);
+}
+
+/** Account credit, or null when Vast can't be asked (never blocks the caller). */
+export async function getCredit(vast: VastClient): Promise<number | null> {
+  try {
+    return (await vast.getAccount()).credit;
+  } catch (err) {
+    debugLog("vast.account_error", { error: errMessage(err) });
+    return null;
+  }
 }
 
 export type ExistingSession =
@@ -773,6 +800,23 @@ export async function downActiveVm(
   return { instanceId, backedUp };
 }
 
+export interface AccountInstance {
+  instance: VastInstance;
+  /** True only for the instance state.json (and thus our agent token) belongs to. */
+  tracked: boolean;
+  burn: Burn;
+}
+
+export async function listAccountInstances(vast: VastClient): Promise<AccountInstance[]> {
+  const state = loadSessionState();
+  const list = await vast.listInstances();
+  return list.map((instance) => ({
+    instance,
+    tracked: state?.instance_id === instance.id,
+    burn: currentBurn(instance),
+  }));
+}
+
 export interface ActiveStatusInfo {
   instance: VastInstance | null;
   state: SessionState | null;
@@ -782,10 +826,24 @@ export interface ActiveStatusInfo {
   agent: AgentStatus | null;
   uptimeSeconds: number;
   estimatedCost: number;
+  /** null when the account endpoint failed. */
+  account: VastAccount | null;
+  burn: Burn | null;
+  /** Credit consumed since rent, per Vast's own billing. */
+  billedSpend: number | null;
+  /** Other instances on the account that are not the one shown (they bill too). */
+  others: AccountInstance[];
 }
 
 export async function getActiveStatus(vast: VastClient, cfg: Config): Promise<ActiveStatusInfo> {
-  const { instance, state } = await findActiveInstance(vast);
+  const [{ instance, state }, account, all] = await Promise.all([
+    findActiveInstance(vast),
+    vast.getAccount().catch((err) => {
+      debugLog("vast.account_error", { error: errMessage(err) });
+      return null;
+    }),
+    listAccountInstances(vast),
+  ]);
   const peers = await getTailscalePeers(cfg.hostname, cfg.paths.tailscale);
   const host = await resolveVmHost(cfg, state, instance);
   const peer = peers.find((p) => p.ip === host) ?? null;
@@ -809,7 +867,57 @@ export async function getActiveStatus(vast: VastClient, cfg: Config): Promise<Ac
   const uptimeSeconds = instance ? Math.max(0, Math.floor((Date.now() - startMs) / 1000)) : 0;
   const estimatedCost = instance ? (uptimeSeconds / 3600) * (instance.dph_total || 0) : 0;
 
-  return { instance, state, host, peer, pingMs, agent, uptimeSeconds, estimatedCost };
+  return {
+    instance,
+    state,
+    host,
+    peer,
+    pingMs,
+    agent,
+    uptimeSeconds,
+    estimatedCost,
+    account,
+    burn: instance ? currentBurn(instance) : null,
+    billedSpend: instance && state?.instance_id === instance.id ? billedSpend(state, account?.credit ?? null) : null,
+    others: all.filter((a) => a.instance.id !== instance?.id),
+  };
+}
+
+export function statusMoney(info: ActiveStatusInfo): MoneySummary {
+  return moneySummary({
+    burn: info.burn,
+    estimatedCost: info.estimatedCost,
+    billedSpend: info.billedSpend,
+    credit: info.account?.credit ?? null,
+    othersBurn: info.others.reduce((sum, o) => sum + o.burn.perHour, 0),
+  });
+}
+
+/** One-line warning about other instances on the account that are billing, or null. */
+export function othersWarning(others: AccountInstance[]): string | null {
+  if (others.length === 0) return null;
+  const burn = others.reduce((sum, o) => sum + o.burn.perHour, 0);
+  const ids = others.map((o) => `#${o.instance.id}`).join(", ");
+  return `${others.length} other instance${others.length > 1 ? "s" : ""} on the account (${ids}) billing $${burn.toFixed(2)}/hr`;
+}
+
+/**
+ * Destroys any instance on the account. The tracked session goes through downActiveVm so it is
+ * backed up first (unless forced); anything else has no agent token, so it can only be destroyed.
+ */
+export async function destroyInstanceById(
+  vast: VastClient,
+  cfg: Config,
+  instanceId: number,
+  opts: { force?: boolean; onLog?: (msg: string) => void } = {},
+): Promise<{ instanceId: number; backedUp: boolean }> {
+  const state = loadSessionState();
+  if (state?.instance_id === instanceId) return await downActiveVm(vast, cfg, opts);
+  const log = opts.onLog ?? (() => {});
+  log(`Destroying untracked instance #${instanceId} (no backup possible)...`);
+  await vast.destroyInstance(instanceId);
+  log(`Instance #${instanceId} destroyed.`);
+  return { instanceId, backedUp: false };
 }
 
 export async function connectMoonlight(
@@ -937,7 +1045,7 @@ export async function runInitWizard(): Promise<void> {
   }
 }
 
-function formatBytes(n: number): string {
+export function formatBytes(n: number): string {
   const units = ["B", "KB", "MB", "GB", "TB"];
   let i = 0;
   while (Math.abs(n) >= 1024 && i < units.length - 1) {

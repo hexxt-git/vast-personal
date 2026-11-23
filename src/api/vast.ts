@@ -101,6 +101,17 @@ export interface VastInstance {
   ssh_port?: number | null;
   public_ipaddr?: string | null;
   label?: string | null;
+  dph_base?: number | null;
+  /** $/hr charged for the allocated disk, also while the instance is stopped. */
+  storage_total_cost?: number | null;
+  disk_space?: number | null;
+  inet_up_billed?: number | null;
+  inet_down_billed?: number | null;
+}
+
+export interface VastAccount {
+  credit: number;
+  balance: number;
 }
 
 export interface RentOfferParams {
@@ -237,6 +248,11 @@ export class VastClient {
   async getInstance(id: number): Promise<VastInstance | null> {
     const data = await this.request<{ instances?: VastInstance }>("GET", `/instances/${id}/`);
     return data.instances ?? null;
+  }
+
+  async getAccount(): Promise<VastAccount> {
+    const data = await this.request<{ credit?: number; balance?: number }>("GET", "/users/current/");
+    return { credit: Number(data.credit ?? 0), balance: Number(data.balance ?? 0) };
   }
 
   async listInstances(): Promise<VastInstance[]> {

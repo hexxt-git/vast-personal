@@ -15,10 +15,9 @@ const SORT_LABELS: Record<SortKey, string> = {
 interface Props {
   vast: VastClient;
   filters: SearchFilters;
-  favoriteIds: Set<number>;
+  recentIds: Set<number>;
   onUpdateFilters: (next: SearchFilters) => void;
   onLaunch: (offer: VastOffer) => void;
-  onToggleFavorite: (machineId: number, label?: string) => void;
   onInputLockChange: (locked: boolean) => void;
   maxRows?: number;
   active: boolean;
@@ -27,10 +26,9 @@ interface Props {
 export function SearchView({
   vast,
   filters,
-  favoriteIds,
+  recentIds,
   onUpdateFilters,
   onLaunch,
-  onToggleFavorite,
   onInputLockChange,
   maxRows = 14,
   active,
@@ -123,9 +121,6 @@ export function SearchView({
         setEditing("min_disk");
       } else if (input === "v") {
         onUpdateFilters({ ...filters, verified: !filters.verified });
-      } else if (input === "f" && sorted[selected]) {
-        const o = sorted[selected]!;
-        onToggleFavorite(o.machine_id, `${o.geolocation} ${o.gpu_name}`);
       } else if (key.return && sorted[selected]) {
         onLaunch(sorted[selected]!);
       }
@@ -149,7 +144,7 @@ export function SearchView({
         </Text>
       </Box>
       <Text color="gray">
-        [Enter] Launch [f] Fav [s] Sort [c] Country [g] GPU [p] Max$/hr [d] Disk [v] Verified [r] Refresh
+        [Enter] Launch [s] Sort [c] Country [g] GPU [p] Max$/hr [d] Disk [v] Verified [r] Refresh
       </Text>
 
       {editing && (
@@ -208,7 +203,7 @@ export function SearchView({
           {visible.map((o, idx) => {
             const realIdx = visibleStart + idx;
             const isSel = realIdx === selected;
-            const star = favoriteIds.has(o.machine_id) ? "★" : " ";
+            const star = recentIds.has(o.machine_id) ? "↺" : " ";
             const vram = `${Math.round(o.gpu_ram / 1024)} GB`;
             const loc = o.geolocation || "-";
             const dph = `$${o.dph_total.toFixed(2)}`;

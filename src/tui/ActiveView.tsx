@@ -11,10 +11,15 @@ import {
   isStoppedInstance,
   mapAgentStage,
   openVmWebUi,
+  othersWarning,
+  statusMoney,
   type ActiveStatusInfo,
   type BootProgress,
 } from "../lifecycle.ts";
 import { BootProgressView } from "./BootProgressView.tsx";
+import { SyncPanel } from "./SyncPanel.tsx";
+
+const LEVEL_COLOR = { ok: undefined, low: "yellow", critical: "red" } as const;
 
 interface Props {
   vast: VastClient;
@@ -33,6 +38,7 @@ export function ActiveView({ vast, cfg, onConnect, onResume, onInputLockChange, 
   const [confirmAction, setConfirmAction] = useState<ConfirmAction | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [showSync, setShowSync] = useState(true);
 
   useEffect(() => {
     onInputLockChange(busy !== null || confirmAction !== null);
@@ -84,8 +90,13 @@ export function ActiveView({ vast, cfg, onConnect, onResume, onInputLockChange, 
 
   useInput(
     (input, key) => {
-      if (busy || !inst || !info) return;
+      if (busy || !info) return;
       const k = input.toLowerCase();
+      if (k === "r") {
+        refresh(true);
+        return;
+      }
+      if (!inst) return;
 
       if (confirmAction) {
         if (k === "y") {
@@ -177,8 +188,8 @@ export function ActiveView({ vast, cfg, onConnect, onResume, onInputLockChange, 
         openVmWebUi(vast, cfg)
           .then((url) => setMessage(`Opened ${url} in your browser.`))
           .catch((e) => setError(e instanceof Error ? e.message : String(e)));
-      } else if (k === "r") {
-        refresh(true);
+      } else if (k === "v") {
+        setShowSync((v) => !v);
       }
     },
     { isActive: active },
@@ -186,10 +197,29 @@ export function ActiveView({ vast, cfg, onConnect, onResume, onInputLockChange, 
 
   if (!info) return <Text color="gray">Loading active VM status...</Text>;
 
+  const money = statusMoney(info);
+  const warning = othersWarning(info.others);
+  const moneyText = (
+    <Text>
+      Cost: <Text bold>{money.rate}</Text>
+      {money.session ? ` · ${money.session}` : ""} ·{" "}
+      <Text bold color={LEVEL_COLOR[money.level]}>
+        {money.credit ?? "credit unavailable"}
+      </Text>
+    </Text>
+  );
+  const warningText = warning && (
+    <Text color="yellow" bold>
+      ⚠ {warning} — see [4] Account
+    </Text>
+  );
+
   if (!inst) {
     return (
       <Box flexDirection="column">
-        <Text color="gray">No active VM running. Pick a host in [1] Favorites or [2] Search.</Text>
+        <Text color="gray">No active VM running. Pick a host in [1] Recent or [2] Search.</Text>
+        {warningText}
+        {moneyText}
         {message && <Text color="green">{message}</Text>}
         {error && <Text color="red">{error}</Text>}
       </Box>
@@ -222,7 +252,9 @@ export function ActiveView({ vast, cfg, onConnect, onResume, onInputLockChange, 
     <Box flexDirection="column">
       <Text bold color={canConnect ? "green" : isStopped ? "yellow" : "cyan"}>
         Active VM · #{inst.id} ({inst.actual_status || "starting"})
+        {info.state?.instance_id !== inst.id ? " · not tracked by this Mac (no agent token)" : ""}
       </Text>
+      {warningText}
 
       {bootProgress && (
         <Box marginTop={1}>
@@ -235,10 +267,9 @@ export function ActiveView({ vast, cfg, onConnect, onResume, onInputLockChange, 
           GPU: <Text bold>{inst.gpu_name}</Text> ({inst.geolocation}) · Machine m:{inst.machine_id}
         </Text>
         <Text>
-          Uptime: <Text bold>{formatDuration(info.uptimeSeconds)}</Text> · Rate:{" "}
-          <Text bold>${inst.dph_total.toFixed(2)}/hr</Text> · Est. Cost:{" "}
-          <Text bold color="yellow">${info.estimatedCost.toFixed(3)}</Text>
+          Uptime: <Text bold>{formatDuration(info.uptimeSeconds)}</Text> · Disk: {inst.disk_space ? `${Math.round(inst.disk_space)} GB` : "?"}
         </Text>
+        {moneyText}
         <Text>
           Host: <Text bold>{info.host}</Text> · Tailscale:{" "}
           {info.peer?.online
@@ -263,9 +294,10 @@ export function ActiveView({ vast, cfg, onConnect, onResume, onInputLockChange, 
             Sync: {formatSyncSummary(info.agent.sync, info.agent.now)}
           </Text>
         )}
+        {info.agent && showSync && <SyncPanel agent={info.agent} />}
       </Box>
 
-      <Box marginTop={1} gap={2}>
+      <Box marginTop={1} columnGap={2} flexWrap="wrap">
         <Text color={canConnect ? "cyan" : "gray"}>
           [c] Connect{canConnect ? "" : " (waiting for Sunshine)"}
         </Text>
@@ -278,6 +310,7 @@ export function ActiveView({ vast, cfg, onConnect, onResume, onInputLockChange, 
         ) : (
           <Text color="cyan">[x] Stop (Keep Disk)</Text>
         )}
+        <Text color={info.agent?.sync ? "cyan" : "gray"}>[v] {showSync ? "Hide" : "Show"} sync</Text>
         <Text color="cyan">[r] Refresh</Text>
       </Box>
 

@@ -4,6 +4,7 @@ import { launchMoonlight } from "../api/moonlight.ts";
 import { checkTcpPort } from "../api/tailscale.ts";
 import { costPerTb, type VastClient, type VastOffer } from "../api/vast.ts";
 import type { Config, SearchFilters, Secrets, SessionState } from "../config/schema.ts";
+import { loadRecentMachines } from "../config/recents.ts";
 import { saveConfig } from "../config/store.ts";
 import {
   downActiveVm,
@@ -13,16 +14,18 @@ import {
   waitForVmReady,
   type BootProgress,
 } from "../lifecycle.ts";
+import { formatRunway, runwayHours, runwayLevel } from "../billing.ts";
+import { AccountView } from "./AccountView.tsx";
 import { ActiveView } from "./ActiveView.tsx";
 import { BootProgressView } from "./BootProgressView.tsx";
-import { FavoritesView } from "./FavoritesView.tsx";
+import { RecentView } from "./RecentView.tsx";
 import { SearchView } from "./SearchView.tsx";
 import { TeardownCountdown } from "./TeardownCountdown.tsx";
 
-type Tab = "favorites" | "search" | "active";
+type Tab = "recent" | "search" | "active" | "account";
 type Overlay =
   | { kind: "none" }
-  | { kind: "confirm"; offer: VastOffer }
+  | { kind: "confirm"; offer: VastOffer; credit?: number | null }
   | { kind: "boot"; progress: BootProgress; error?: string | null }
   | { kind: "streaming"; host: string }
   | { kind: "teardown" }
@@ -42,7 +45,7 @@ export function App({ vast, initialConfig, secrets }: Props) {
     rows: stdout.rows || 24,
   });
   const [cfg, setCfg] = useState<Config>(initialConfig);
-  const [tab, setTab] = useState<Tab>("favorites");
+  const [tab, setTab] = useState<Tab>("recent");
   const [overlay, setOverlay] = useState<Overlay>({ kind: "none" });
   const [inputLocked, setInputLocked] = useState(false);
   const [editingDisk, setEditingDisk] = useState(false);
@@ -62,23 +65,13 @@ export function App({ vast, initialConfig, secrets }: Props) {
     };
   }, [stdout]);
 
-  const favoriteIds = useMemo(() => new Set(cfg.favorites.map((f) => f.machine_id)), [cfg.favorites]);
+  // Re-read on tab switches: a rental (or [x] in Recent) updates the file.
+  const recentIds = useMemo(() => new Set(loadRecentMachines().map((r) => r.machine_id)), [tab]);
 
   const updateConfig = useCallback((next: Config) => {
     setCfg(next);
     saveConfig(next);
   }, []);
-
-  const toggleFavorite = useCallback(
-    (machineId: number, label = "") => {
-      const exists = cfg.favorites.some((f) => f.machine_id === machineId);
-      const favorites = exists
-        ? cfg.favorites.filter((f) => f.machine_id !== machineId)
-        : [...cfg.favorites, { machine_id: machineId, label }];
-      updateConfig({ ...cfg, favorites });
-    },
-    [cfg, updateConfig],
-  );
 
   const updateFilters = useCallback(
     (filters: SearchFilters) =>
@@ -209,7 +202,7 @@ export function App({ vast, initialConfig, secrets }: Props) {
         onLog: (status) => setOverlay({ kind: "destroying", status }),
       });
       setOverlay({ kind: "none" });
-      setTab("favorites");
+      setTab("recent");
     } catch (e) {
       setOverlay({
         kind: "destroying",
@@ -219,9 +212,21 @@ export function App({ vast, initialConfig, secrets }: Props) {
     }
   }, [vast, cfg]);
 
-  const requestLaunch = useCallback((offer: VastOffer) => {
-    setOverlay({ kind: "confirm", offer });
-  }, []);
+  const requestLaunch = useCallback(
+    (offer: VastOffer) => {
+      setOverlay({ kind: "confirm", offer });
+      vast
+        .getAccount()
+        .then((a) => a.credit)
+        .catch(() => null)
+        .then((credit) =>
+          setOverlay((prev) =>
+            prev.kind === "confirm" && prev.offer.id === offer.id ? { ...prev, credit } : prev,
+          ),
+        );
+    },
+    [vast],
+  );
 
   useInput((input, key) => {
     if (overlay.kind === "confirm") {
@@ -270,9 +275,10 @@ export function App({ vast, initialConfig, secrets }: Props) {
     }
     if (overlay.kind !== "none" || inputLocked) return;
 
-    if (input === "1") setTab("favorites");
+    if (input === "1") setTab("recent");
     else if (input === "2") setTab("search");
     else if (input === "3") setTab("active");
+    else if (input === "4") setTab("account");
     else if (input === "q") exit();
   });
 
@@ -286,14 +292,17 @@ export function App({ vast, initialConfig, secrets }: Props) {
           <Text bold color="magenta">
             vast-personal
           </Text>
-          <Text bold={tab === "favorites"} color={tab === "favorites" ? "cyan" : "gray"}>
-            [1] Favorites
+          <Text bold={tab === "recent"} color={tab === "recent" ? "cyan" : "gray"}>
+            [1] Recent
           </Text>
           <Text bold={tab === "search"} color={tab === "search" ? "cyan" : "gray"}>
             [2] Search
           </Text>
           <Text bold={tab === "active"} color={tab === "active" ? "cyan" : "gray"}>
             [3] Active VM
+          </Text>
+          <Text bold={tab === "account"} color={tab === "account" ? "cyan" : "gray"}>
+            [4] Account
           </Text>
         </Box>
         <Text color="gray">[q] Quit</Text>
@@ -320,6 +329,25 @@ export function App({ vast, initialConfig, secrets }: Props) {
             <Text>
               Disk: <Text bold>{cfg.disk_gb} GB</Text> ({Math.round(overlay.offer.disk_bw)} MB/s) · Hostname: {cfg.hostname}
             </Text>
+            {overlay.credit === undefined ? (
+              <Text color="gray">Credit: checking...</Text>
+            ) : overlay.credit === null ? (
+              <Text color="yellow">Credit: unavailable (Vast account endpoint failed)</Text>
+            ) : (
+              (() => {
+                const hours = runwayHours(overlay.credit, overlay.offer.dph_total);
+                const level = runwayLevel(hours);
+                return (
+                  <Text>
+                    Credit:{" "}
+                    <Text bold color={level === "ok" ? "green" : level === "low" ? "yellow" : "red"}>
+                      ${overlay.credit.toFixed(2)}
+                    </Text>{" "}
+                    {formatRunway(hours)} at this rate (excludes other instances and bandwidth)
+                  </Text>
+                );
+              })()
+            )}
           </Box>
           {editingDisk ? (
             <Box marginTop={1}>
@@ -375,29 +403,25 @@ export function App({ vast, initialConfig, secrets }: Props) {
         </Box>
       )}
 
-      {mainActive && tab === "favorites" && (
-        <FavoritesView
-          vast={vast}
-          favorites={cfg.favorites}
-          onLaunch={requestLaunch}
-          onToggleFavorite={toggleFavorite}
-          onInputLockChange={setInputLocked}
-          active={mainActive}
-        />
+      {mainActive && tab === "recent" && (
+        <RecentView vast={vast} maxDph={cfg.filters.max_dph} onLaunch={requestLaunch} active={mainActive} />
       )}
 
       {mainActive && tab === "search" && (
         <SearchView
           vast={vast}
           filters={cfg.filters}
-          favoriteIds={favoriteIds}
+          recentIds={recentIds}
           onUpdateFilters={updateFilters}
           onLaunch={requestLaunch}
-          onToggleFavorite={toggleFavorite}
           onInputLockChange={setInputLocked}
           maxRows={maxListRows}
           active={mainActive}
         />
+      )}
+
+      {mainActive && tab === "account" && (
+        <AccountView vast={vast} cfg={cfg} onInputLockChange={setInputLocked} active={mainActive} />
       )}
 
       {mainActive && tab === "active" && (

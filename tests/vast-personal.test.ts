@@ -20,12 +20,28 @@ import {
   type VastOffer,
 } from "../src/api/vast.ts";
 import {
+  destroyInstanceById,
   downActiveVm,
   inspectExistingSession,
+  listAccountInstances,
   provisionAndBoot,
+  resolveTargetOffer,
   resumeStoppedVm,
   waitForVmReady,
 } from "../src/lifecycle.ts";
+import {
+  billedSpend,
+  currentBurn,
+  formatRate,
+  formatRunway,
+  moneyLine,
+  moneySummary,
+  runwayHours,
+  runwayLevel,
+} from "../src/billing.ts";
+import { forgetRecentMachine, loadRecentMachines, recordRecentMachine } from "../src/config/recents.ts";
+import { repoConfigKey } from "../src/doctor.ts";
+import { nextSyncText, parseResticTime, runRow, vmToLocalMs } from "../src/syncView.ts";
 import {
   clearSessionState,
   configPaths,
@@ -86,13 +102,8 @@ describe("config & secrets store", () => {
     expect(defaults.filters.country).toBe("FR");
     expect(defaults.template_hash_id).toBe("f9bb9652ab48da78a288dc982035ccb4");
 
-    saveConfig({
-      ...defaults,
-      favorites: [{ machine_id: 152291, label: "France RTX 5070" }],
-      paths: { moonlight: "/custom/moonlight" },
-    });
+    saveConfig({ ...defaults, paths: { moonlight: "/custom/moonlight" } });
     const reloaded = loadConfig();
-    expect(reloaded.favorites).toEqual([{ machine_id: 152291, label: "France RTX 5070" }]);
     expect(reloaded.paths.moonlight).toBe("/custom/moonlight");
 
     saveSecrets({
@@ -554,6 +565,168 @@ describe("session state transitions", () => {
     expect(destroyed).toBe(false);
     expect(stages).toContain("apt");
   }, 20_000);
+
+  test("listAccountInstances marks only the state.json instance as tracked, regardless of label", async () => {
+    process.env.VAST_PERSONAL_CONFIG_DIR = makeTempDir();
+    saveSessionState(baseState);
+    const vast = fakeVast({
+      listInstances: async () => [
+        { id: 7, label: "vast-personal", actual_status: "running", dph_total: 0.3 },
+        { id: 8, label: "vast-personal", actual_status: "exited", intended_status: "stopped", dph_total: 0.3, storage_total_cost: 0.004 },
+        { id: 9, label: null, actual_status: "running", dph_total: 0.5 },
+      ],
+    });
+    const items = await listAccountInstances(vast);
+    expect(items.map((i) => [i.instance.id, i.tracked, i.burn.perHour, i.burn.kind])).toEqual([
+      [7, true, 0.3, "compute"],
+      [8, false, 0.004, "storage"],
+      [9, false, 0.5, "compute"],
+    ]);
+  });
+
+  test("destroyInstanceById backs up the tracked VM but destroys untracked ones directly", async () => {
+    process.env.VAST_PERSONAL_CONFIG_DIR = makeTempDir();
+    saveSessionState(baseState);
+    const destroyed: number[] = [];
+    const vast = fakeVast({
+      getInstance: async (id: number) => ({ id, actual_status: "exited", intended_status: "stopped" }),
+      destroyInstance: async (id: number) => {
+        destroyed.push(id);
+      },
+    });
+    // Tracked + stopped: goes through downActiveVm, which refuses because no backup is possible.
+    await expect(destroyInstanceById(vast, cfg(), 7)).rejects.toThrow("is stopped");
+    expect(destroyed).toEqual([]);
+
+    const res = await destroyInstanceById(vast, cfg(), 42);
+    expect(res).toEqual({ instanceId: 42, backedUp: false });
+    expect(destroyed).toEqual([42]);
+    expect(loadSessionState()?.instance_id).toBe(7);
+  });
+
+  test("resolveTargetOffer prefers recent machines within max $/hr, else cheapest", async () => {
+    process.env.VAST_PERSONAL_CONFIG_DIR = makeTempDir();
+    const o = (machine_id: number, dph_total: number, rentable = true) =>
+      ({ id: machine_id * 10, machine_id, dph_total, rentable, disk_space: 500, gpu_name: "G", geolocation: "FR" }) as VastOffer;
+    recordRecentMachine(o(1, 9));
+    recordRecentMachine(o(2, 0.2));
+    const c = { ...cfg(), filters: { ...cfg().filters, max_dph: 1 } };
+    const vast = fakeVast({
+      getOffersForMachines: async () => [o(1, 9), o(2, 0.2, false)],
+      searchOffers: async () => [o(3, 0.1)],
+    });
+    // m:2 is the most recent but rented; m:1 is over max $/hr → cheapest search result.
+    expect((await resolveTargetOffer(vast, c, {})).machine_id).toBe(3);
+    // --recent ignores the price cap.
+    expect((await resolveTargetOffer(vast, c, { recentOnly: true })).machine_id).toBe(1);
+    expect((await resolveTargetOffer(vast, c, { auto: true })).machine_id).toBe(3);
+  });
+});
+
+describe("recent machines", () => {
+  test("records newest first, counts sessions, forgets, and caps the list", () => {
+    process.env.VAST_PERSONAL_CONFIG_DIR = makeTempDir();
+    const offer = (machine_id: number, dph_total = 0.1) =>
+      ({ machine_id, dph_total, gpu_name: "RTX", geolocation: "FR" }) as VastOffer;
+    recordRecentMachine(offer(1));
+    recordRecentMachine(offer(2));
+    recordRecentMachine(offer(1, 0.3));
+    const list = loadRecentMachines();
+    expect(list.map((m) => [m.machine_id, m.sessions, m.dph_total])).toEqual([
+      [1, 2, 0.3],
+      [2, 1, 0.1],
+    ]);
+    expect(forgetRecentMachine(1).map((m) => m.machine_id)).toEqual([2]);
+    for (let i = 100; i < 130; i++) recordRecentMachine(offer(i));
+    expect(loadRecentMachines()).toHaveLength(20);
+  });
+
+  test("old [[favorites]] in config.toml are imported once", () => {
+    const dir = makeTempDir();
+    process.env.VAST_PERSONAL_CONFIG_DIR = dir;
+    writeFileSync(
+      join(dir, "config.toml"),
+      'hostname = "vast-gpu"\n\n[[favorites]]\nmachine_id = 152291\nlabel = "France RTX 5070"\n',
+    );
+    loadConfig();
+    expect(loadRecentMachines().map((m) => [m.machine_id, m.gpu_name, m.last_used_at])).toEqual([
+      [152291, "France RTX 5070", null],
+    ]);
+    forgetRecentMachine(152291);
+    loadConfig();
+    expect(loadRecentMachines()).toEqual([]);
+  });
+});
+
+describe("billing", () => {
+  const inst = (o: Record<string, unknown>) => ({ id: 1, dph_total: 0.4, storage_total_cost: 0.005, ...o }) as never;
+
+  test("burn is compute while running/booting and storage only while stopped", () => {
+    expect(currentBurn(inst({ actual_status: "running", intended_status: "running" }))).toEqual({ perHour: 0.4, kind: "compute" });
+    expect(currentBurn(inst({ actual_status: "loading", intended_status: "running" }))).toEqual({ perHour: 0.4, kind: "compute" });
+    expect(currentBurn(inst({ actual_status: "exited", intended_status: "stopped" }))).toEqual({ perHour: 0.005, kind: "storage" });
+    expect(currentBurn(inst({ actual_status: "exited", intended_status: "stopped", storage_total_cost: null }))).toEqual({ perHour: 0, kind: "storage" });
+  });
+
+  test("billed spend, runway and summary", () => {
+    const baseSession = { instance_id: 1, agent_token: "t", started_at: "2026-01-01T00:00:00Z" };
+    expect(billedSpend({ ...baseSession, credit_at_start: 5 }, 4.25)).toBe(0.75);
+    expect(billedSpend({ ...baseSession, credit_at_start: 5 }, 9)).toBeNull();
+    expect(billedSpend(null, 4)).toBeNull();
+    expect(runwayHours(3, 0)).toBeNull();
+    expect(runwayHours(3, 0.5)).toBe(6);
+    expect(runwayLevel(6)).toBe("ok");
+    expect(runwayLevel(1)).toBe("low");
+    expect(runwayLevel(0.2)).toBe("critical");
+    expect(formatRunway(0.25)).toBe("≈ 15m left");
+    expect(formatRate(0.0042)).toBe("$0.0042/hr");
+
+    const m = moneySummary({
+      burn: { perHour: 0.5, kind: "compute" },
+      estimatedCost: 0.6,
+      billedSpend: 0.55,
+      credit: 1,
+      othersBurn: 0.5,
+    });
+    expect(m.level).toBe("low");
+    expect(moneyLine(m)).toBe("$0.50/hr now · session $0.55 billed (est. $0.60) · credit $1.00 ≈ 1.0h left");
+    expect(moneyLine(moneySummary({ burn: null, estimatedCost: 0, billedSpend: null, credit: 3, othersBurn: 0 }))).toBe(
+      "nothing billing · credit $3.00",
+    );
+  });
+});
+
+describe("sync view formatting", () => {
+  test("parses restic nanosecond timestamps", () => {
+    expect(parseResticTime("2026-11-23T08:12:04.123456789+00:00")).toBe(Date.UTC(2026, 10, 23, 8, 12, 4, 123));
+    expect(parseResticTime("garbage")).toBeNull();
+  });
+
+  test("maps VM clock to local clock and describes runs", () => {
+    expect(vmToLocalMs(1000, 1100, 50_000_000)).toBe(50_000_000 - 100_000);
+    const row = runRow(
+      { trigger: "timer", started_at: 990, finished_at: 1000, ok: true, data_added: 2048, files_new: 3, files_changed: 1, duration: 10, snapshot_id: "abcdef1234" },
+      1100,
+    );
+    expect(row.ok).toBe(true);
+    expect(row.detail).toBe("+2.0 KB · 3 new / 1 changed · 0m 10s · abcdef12");
+    expect(runRow({ trigger: "manual", started_at: 1, ok: false, exit_code: 1, error: "boom" }, 2).detail).toBe("exit 1: boom");
+  });
+
+  test("next sync countdown", () => {
+    const base = { enabled: true, healthy: true, interval_sec: 300, keep_last: 5, running: null, last_attempt: null, last_success: null, consecutive_failures: 0, snapshots: [] };
+    expect(nextSyncText({ ...base, next_at: 1150 }, 1000)).toBe("next sync in 2m 30s");
+    expect(nextSyncText({ ...base, next_at: 900 }, 1000)).toBe("next sync due now");
+    expect(nextSyncText({ ...base, next_at: null, running: { trigger: "timer", started_at: 960 } }, 1000)).toBe("syncing now (timer, 0m 40s)");
+    expect(nextSyncText({ ...base, enabled: false, next_at: null }, 1000)).toBe("sync starts after the initial restore");
+  });
+});
+
+describe("doctor", () => {
+  test("repoConfigKey points at restic's config object, honoring a prefix", () => {
+    expect(repoConfigKey("s3:https://acct.r2.cloudflarestorage.com/bucket")).toBe("config");
+    expect(repoConfigKey("s3:https://acct.r2.cloudflarestorage.com/bucket/some/prefix")).toBe("some/prefix/config");
+  });
 });
 
 describe("VM helper (sync, status, HTTP agent)", () => {

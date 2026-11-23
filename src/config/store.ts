@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { getConfigDir } from "../platform.ts";
+import { migrateFavorites } from "./recents.ts";
 import {
   ConfigSchema,
   SecretsSchema,
@@ -89,14 +90,6 @@ function serializeConfigToml(cfg: Config): string {
     `max_down_tb = ${cfg.filters.max_down_tb}`,
     `max_up_tb = ${cfg.filters.max_up_tb}`,
   );
-  for (const fav of cfg.favorites) {
-    lines.push(
-      "",
-      "[[favorites]]",
-      `machine_id = ${fav.machine_id}`,
-      `label = ${tomlString(fav.label)}`,
-    );
-  }
   return lines.join("\n") + "\n";
 }
 
@@ -106,7 +99,15 @@ export function loadConfig(): Config {
     return ConfigSchema.parse({});
   }
   const raw = readFileSync(configFile, "utf8");
-  const parsed = Bun.TOML.parse(raw);
+  const parsed = Bun.TOML.parse(raw) as { favorites?: unknown };
+  if (Array.isArray(parsed.favorites)) {
+    migrateFavorites(
+      parsed.favorites.filter(
+        (f): f is { machine_id: number; label?: string } =>
+          typeof f === "object" && f !== null && Number.isInteger((f as { machine_id?: unknown }).machine_id),
+      ),
+    );
+  }
   return ConfigSchema.parse(parsed);
 }
 

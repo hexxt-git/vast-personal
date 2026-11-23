@@ -25,7 +25,10 @@ export interface SyncInfo {
   consecutive_failures: number;
   snapshots: { id: string; time: string }[];
   next_at: number | null;
+  last_prune_at?: number | null;
   last_prune_error?: string | null;
+  /** Newest first. */
+  history?: SyncRun[];
 }
 
 export interface AgentStatus {
@@ -35,6 +38,9 @@ export interface AgentStatus {
   restored?: boolean;
   log_tail?: string[];
   sync?: SyncInfo;
+  disk?: { total: number; used: number; free: number } | null;
+  tailscale?: { state: string | null; ip: string | null; online: boolean } | null;
+  uptime_sec?: number | null;
   /** VM clock (epoch seconds); sync timestamps are relative to it. */
   now?: number;
 }
