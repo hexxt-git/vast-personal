@@ -19,29 +19,34 @@ export function relaxedFilters(f: SearchFilters): SearchFilters {
   };
 }
 
-/** Short reasons an offer misses the numeric targets; empty when it meets them all. */
-export function missReasons(o: VastOffer, f: SearchFilters): string[] {
-  const out: string[] = [];
-  if (o.dph_total > f.max_dph) out.push(`+$${(o.dph_total - f.max_dph).toFixed(2)}/hr`);
-  if (o.disk_space < f.min_disk) out.push(`disk ${Math.floor(o.disk_space)}G`);
-  const down = costPerTb(o.inet_down_cost);
-  const up = costPerTb(o.inet_up_cost);
-  if (down > f.max_down_tb) out.push(`down $${down.toFixed(1)}/TB`);
-  if (up > f.max_up_tb) out.push(`up $${up.toFixed(1)}/TB`);
+export type MissKey = "price" | "disk" | "down" | "up";
+
+/** Targets the offer misses; empty when it meets them all. */
+export function missedTargets(o: VastOffer, f: SearchFilters): MissKey[] {
+  const out: MissKey[] = [];
+  if (o.dph_total > f.max_dph) out.push("price");
+  if (o.disk_space < f.min_disk) out.push("disk");
+  if (costPerTb(o.inet_down_cost) > f.max_down_tb) out.push("down");
+  if (costPerTb(o.inet_up_cost) > f.max_up_tb) out.push("up");
   return out;
+}
+
+/** Average of download and upload speed, in Mbps. */
+export function netSpeed(o: VastOffer): number {
+  return ((o.inet_down || 0) + (o.inet_up || 0)) / 2;
 }
 
 export interface RankedOffer {
   offer: VastOffer;
   /** Empty for a full match; one entry for a near miss. */
-  misses: string[];
+  misses: MissKey[];
 }
 
 /** Matches plus offers missing exactly one target; one row per machine (fewest misses, then cheapest). */
 export function classifyOffers(offers: VastOffer[], f: SearchFilters): RankedOffer[] {
   const out = new Map<number, RankedOffer>();
   for (const offer of offers) {
-    const misses = missReasons(offer, f);
+    const misses = missedTargets(offer, f);
     if (misses.length > 1) continue;
     const prev = out.get(offer.machine_id);
     if (

@@ -42,7 +42,7 @@ import {
 import { forgetRecentMachine, loadRecentMachines, recordRecentMachine } from "../src/config/recents.ts";
 import { repoConfigKey } from "../src/doctor.ts";
 import { nextSyncText, parseResticTime, runRow, vmToLocalMs } from "../src/syncView.ts";
-import { classifyOffers, missReasons, relaxedFilters } from "../src/search.ts";
+import { classifyOffers, missedTargets, netSpeed, relaxedFilters } from "../src/search.ts";
 import {
   clearSessionState,
   configPaths,
@@ -921,11 +921,12 @@ describe("search near misses", () => {
     );
     expect(ranked.map((r) => [r.offer.id, r.misses])).toEqual([
       [1, []],
-      [2, ["+$0.10/hr"]],
-      [3, ["disk 50G"]],
-      [5, ["up $14.0/TB"]],
+      [2, ["price"]],
+      [3, ["disk"]],
+      [5, ["up"]],
     ]);
-    expect(missReasons(offer({ dph_total: 0.3 }), f)).toEqual([]);
+    expect(missedTargets(offer({ dph_total: 0.3 }), f)).toEqual([]);
+    expect(netSpeed(offer({ inet_down: 900, inet_up: 100 }))).toBe(500);
     // Same machine under different offer ids: the matching (then cheaper) entry wins.
     const dedup = classifyOffers(
       [

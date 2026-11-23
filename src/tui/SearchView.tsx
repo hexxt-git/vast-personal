@@ -2,13 +2,14 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { Box, Text, useInput } from "ink";
 import { costPerTb, type VastClient, type VastOffer } from "../api/vast.ts";
 import type { SearchFilters } from "../config/schema.ts";
-import { searchWithNearMisses, type RankedOffer } from "../search.ts";
+import { netSpeed, searchWithNearMisses, type MissKey, type RankedOffer } from "../search.ts";
 
-type SortKey = "dph" | "bw" | "vram" | "disk";
-const SORT_KEYS: SortKey[] = ["dph", "bw", "vram", "disk"];
+type SortKey = "dph" | "bw" | "net" | "vram" | "disk";
+const SORT_KEYS: SortKey[] = ["dph", "bw", "net", "vram", "disk"];
 const SORT_LABELS: Record<SortKey, string> = {
   dph: "$/hr",
   bw: "BW $/TB",
+  net: "Net Speed",
   vram: "VRAM",
   disk: "Disk Speed",
 };
@@ -72,6 +73,7 @@ export function SearchView({
       if (sortBy === "bw") {
         return a.inet_down_cost + a.inet_up_cost - (b.inet_down_cost + b.inet_up_cost);
       }
+      if (sortBy === "net") return netSpeed(b) - netSpeed(a);
       if (sortBy === "vram") return b.gpu_ram - a.gpu_ram;
       return b.disk_bw - a.disk_bw;
     });
@@ -203,11 +205,11 @@ export function SearchView({
             <Box width={15}>
               <Text color="gray">BW $/TB</Text>
             </Box>
-            <Box width={12}>
-              <Text color="gray">DISK MB/s</Text>
+            <Box width={10}>
+              <Text color="gray">NET Mbps</Text>
             </Box>
-            <Box width={18}>
-              <Text color="gray">MISSES</Text>
+            <Box width={16}>
+              <Text color="gray">DISK GB @ MB/s</Text>
             </Box>
           </Box>
           {visible.map(({ offer: o, misses }, idx) => {
@@ -217,9 +219,9 @@ export function SearchView({
             const vram = `${Math.round(o.gpu_ram / 1024)} GB`;
             const loc = o.geolocation || "-";
             const dph = `$${o.dph_total.toFixed(2)}`;
-            const bw = `$${costPerTb(o.inet_down_cost).toFixed(1)} / $${costPerTb(o.inet_up_cost).toFixed(1)}`;
-            const disk = `${Math.round(o.disk_bw)}`;
-            const rowColor = isSel ? "cyan" : misses.length ? "yellow" : undefined;
+            const disk = `${Math.floor(o.disk_space)} @ ${Math.round(o.disk_bw)}`;
+            const rowColor = isSel ? "cyan" : undefined;
+            const missColor = (k: MissKey) => (misses.includes(k) ? "yellow" : rowColor);
             return (
               <Box key={o.id} width="100%">
                 <Box width={4}>
@@ -248,23 +250,25 @@ export function SearchView({
                   </Text>
                 </Box>
                 <Box width={10}>
-                  <Text color={rowColor} bold={isSel}>
+                  <Text color={missColor("price")} bold={isSel}>
                     {dph}
                   </Text>
                 </Box>
                 <Box width={15}>
-                  <Text color={rowColor} bold={isSel}>
-                    {bw}
+                  <Text bold={isSel}>
+                    <Text color={missColor("down")}>${costPerTb(o.inet_down_cost).toFixed(1)}</Text>
+                    <Text color={rowColor}> / </Text>
+                    <Text color={missColor("up")}>${costPerTb(o.inet_up_cost).toFixed(1)}</Text>
                   </Text>
                 </Box>
-                <Box width={12}>
+                <Box width={10}>
                   <Text color={rowColor} bold={isSel}>
+                    {Math.round(netSpeed(o))}
+                  </Text>
+                </Box>
+                <Box width={16}>
+                  <Text color={missColor("disk")} bold={isSel}>
                     {disk}
-                  </Text>
-                </Box>
-                <Box width={18}>
-                  <Text color="yellow" bold={isSel} wrap="truncate-end">
-                    {misses.join(", ")}
                   </Text>
                 </Box>
               </Box>
