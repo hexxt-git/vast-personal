@@ -3,12 +3,12 @@ import type { SearchFilters } from "./config/schema.ts";
 
 /** How far past a target an offer may be and still count as a near miss. */
 export const NEAR_MISS = {
-  price: 1.2,
-  disk: 0.8,
-  bandwidth: 1.25,
+  price: 1.4,
+  disk: 0.6,
+  bandwidth: 1.5,
 } as const;
 
-/** Numeric targets widened by the near-miss tolerances; country, GPU and verified stay as-is. */
+/** Numeric targets widened by the near-miss tolerances; country, GPU and verified stay strict. */
 export function relaxedFilters(f: SearchFilters): SearchFilters {
   return {
     ...f,
@@ -37,36 +37,20 @@ export interface RankedOffer {
   misses: string[];
 }
 
-/**
- * Merges three result sets into matches plus offers missing exactly one target. Vast's
- * `verified` query filter doesn't correspond to any field on the returned offer, so
- * "unverified" is inferred from which query an offer came back in.
- */
-export function classifyOffers(
-  strict: VastOffer[],
-  relaxed: VastOffer[],
-  relaxedUnverified: VastOffer[],
-  f: SearchFilters,
-): RankedOffer[] {
-  // Keyed by machine: the queries can return different offer ids for the same machine.
+/** Matches plus offers missing exactly one target; one row per machine (fewest misses, then cheapest). */
+export function classifyOffers(offers: VastOffer[], f: SearchFilters): RankedOffer[] {
   const out = new Map<number, RankedOffer>();
-  const add = (r: RankedOffer) => {
-    const prev = out.get(r.offer.machine_id);
+  for (const offer of offers) {
+    const misses = missReasons(offer, f);
+    if (misses.length > 1) continue;
+    const prev = out.get(offer.machine_id);
     if (
       !prev ||
-      r.misses.length < prev.misses.length ||
-      (r.misses.length === prev.misses.length && r.offer.dph_total < prev.offer.dph_total)
+      misses.length < prev.misses.length ||
+      (misses.length === prev.misses.length && offer.dph_total < prev.offer.dph_total)
     ) {
-      out.set(r.offer.machine_id, r);
+      out.set(offer.machine_id, { offer, misses });
     }
-  };
-  for (const offer of strict) add({ offer, misses: [] });
-  const passesVerified = new Set(relaxed.map((o) => o.id));
-  for (const offer of [...relaxed, ...relaxedUnverified]) {
-    const misses = missReasons(offer, f);
-    if (f.verified && !passesVerified.has(offer.id)) misses.push("unverified");
-    // An offer can also be missing from the strict results simply because of the result limit.
-    if (misses.length <= 1) add({ offer, misses });
   }
   return [...out.values()];
 }
@@ -74,13 +58,7 @@ export function classifyOffers(
 export async function searchWithNearMisses(
   vast: VastClient,
   f: SearchFilters,
-  limit = 40,
+  limit = 80,
 ): Promise<RankedOffer[]> {
-  const relaxed = relaxedFilters(f);
-  const [strict, near, nearUnverified] = await Promise.all([
-    vast.searchOffers(f, limit),
-    vast.searchOffers(relaxed, limit),
-    f.verified ? vast.searchOffers({ ...relaxed, verified: false }, limit) : Promise.resolve([]),
-  ]);
-  return classifyOffers(strict, near, nearUnverified, f);
+  return classifyOffers(await vast.searchOffers(relaxedFilters(f), limit), f);
 }

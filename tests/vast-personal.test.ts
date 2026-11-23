@@ -901,42 +901,39 @@ describe("search near misses", () => {
 
   test("relaxed filters widen numeric targets only", () => {
     const r = relaxedFilters(f);
-    expect(r.max_dph).toBeCloseTo(0.36);
-    expect(r.min_disk).toBe(64);
-    expect(r.max_down_tb).toBe(12.5);
+    expect(r.max_dph).toBeCloseTo(0.42);
+    expect(r.min_disk).toBe(48);
+    expect(r.max_down_tb).toBe(15);
     expect(r.verified).toBe(true);
     expect(r.country).toBe("FR");
   });
 
-  test("keeps matches and single misses, infers unverified from the query it came from", () => {
-    const strict = [offer({ id: 1 })];
-    const relaxed = [
-      offer({ id: 1 }),
-      offer({ id: 2, dph_total: 0.33 }),
-      offer({ id: 3, disk_space: 70 }),
-      offer({ id: 5, inet_up_cost: 0.012 }),
-    ];
-    const relaxedUnverified = [
-      ...relaxed,
-      offer({ id: 4 }),
-      offer({ id: 6, dph_total: 0.33 }),
-    ];
-    const ranked = classifyOffers(strict, relaxed, relaxedUnverified, f);
+  test("keeps matches and single misses, one row per machine", () => {
+    const ranked = classifyOffers(
+      [
+        offer({ id: 1 }),
+        offer({ id: 2, dph_total: 0.4 }),
+        offer({ id: 3, disk_space: 50 }),
+        offer({ id: 5, inet_up_cost: 0.014 }),
+        offer({ id: 6, dph_total: 0.4, disk_space: 50 }),
+      ],
+      f,
+    );
     expect(ranked.map((r) => [r.offer.id, r.misses])).toEqual([
       [1, []],
-      [2, ["+$0.03/hr"]],
-      [3, ["disk 70G"]],
-      [5, ["up $12.0/TB"]],
-      [4, ["unverified"]],
+      [2, ["+$0.10/hr"]],
+      [3, ["disk 50G"]],
+      [5, ["up $14.0/TB"]],
     ]);
-    // Without the verified requirement nothing is "unverified".
-    expect(classifyOffers([], [offer({ id: 4 })], [], { ...f, verified: false })[0]!.misses).toEqual([]);
     expect(missReasons(offer({ dph_total: 0.3 }), f)).toEqual([]);
     // Same machine under different offer ids: the matching (then cheaper) entry wins.
     const dedup = classifyOffers(
-      [offer({ id: 10, machine_id: 7, dph_total: 0.29 })],
-      [offer({ id: 11, machine_id: 7, dph_total: 0.32 }), offer({ id: 12, machine_id: 8, dph_total: 0.35 }), offer({ id: 13, machine_id: 8, dph_total: 0.31 })],
-      [],
+      [
+        offer({ id: 11, machine_id: 7, dph_total: 0.32 }),
+        offer({ id: 10, machine_id: 7, dph_total: 0.29 }),
+        offer({ id: 12, machine_id: 8, dph_total: 0.35 }),
+        offer({ id: 13, machine_id: 8, dph_total: 0.31 }),
+      ],
       f,
     );
     expect(dedup.map((r) => [r.offer.machine_id, r.offer.id])).toEqual([[7, 10], [8, 13]]);

@@ -52,7 +52,7 @@ export function SearchView({
     setLoading(true);
     setError(null);
     try {
-      setOffers(await searchWithNearMisses(vast, filters, 40));
+      setOffers(await searchWithNearMisses(vast, filters));
       setSelected(0);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -151,11 +151,6 @@ export function SearchView({
       <Text color="gray">
         [Enter] Launch [s] Sort [c] Country [g] GPU [p] Max$/hr [d] Disk [v] Verified [n] Near misses [r] Refresh
       </Text>
-      <Text color="gray">
-        <Text color="yellow">Yellow</Text> = near miss: just outside one target (≤20% over price, ≤20% less disk, ≤25%
-        over bandwidth, or unverified) ·{" "}
-        {showNear ? `${nearCount} shown` : `${nearCount} hidden`}
-      </Text>
 
       {editing && (
         <Box marginTop={1}>
@@ -193,13 +188,13 @@ export function SearchView({
             <Box width={10}>
               <Text color="gray">ID</Text>
             </Box>
-            <Box flexGrow={2} minWidth={18} paddingRight={2}>
+            <Box width={20} paddingRight={2}>
               <Text color="gray">GPU</Text>
             </Box>
             <Box width={8}>
               <Text color="gray">VRAM</Text>
             </Box>
-            <Box flexGrow={2} minWidth={14} paddingRight={2}>
+            <Box width={22} paddingRight={2}>
               <Text color="gray">LOCATION</Text>
             </Box>
             <Box width={10}>
@@ -237,7 +232,7 @@ export function SearchView({
                     {o.machine_id}
                   </Text>
                 </Box>
-                <Box flexGrow={2} minWidth={18} paddingRight={2}>
+                <Box width={20} paddingRight={2}>
                   <Text color={rowColor} bold={isSel} wrap="truncate-end">
                     {o.gpu_name}
                   </Text>
@@ -247,7 +242,7 @@ export function SearchView({
                     {vram}
                   </Text>
                 </Box>
-                <Box flexGrow={2} minWidth={14} paddingRight={2}>
+                <Box width={22} paddingRight={2}>
                   <Text color={rowColor} bold={isSel} wrap="truncate-end">
                     {loc}
                   </Text>
