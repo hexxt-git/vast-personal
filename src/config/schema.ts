@@ -49,6 +49,7 @@ export const SessionStateSchema = z.object({
   agent_token: z.string().min(1),
   agent_host: z.string().optional(),
   started_at: z.string(),
+  provisioned: z.boolean().optional(),
 });
 
 export type Favorite = z.infer<typeof FavoriteSchema>;

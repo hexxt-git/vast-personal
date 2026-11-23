@@ -233,6 +233,7 @@ export class VastClient {
     return data.new_contract;
   }
 
+  /** Resolves null only when Vast reports the instance as gone; transport/API errors throw. */
   async getInstance(id: number): Promise<VastInstance | null> {
     const data = await this.request<{ instances?: VastInstance }>("GET", `/instances/${id}/`);
     return data.instances ?? null;
@@ -250,6 +251,10 @@ export class VastClient {
 
   async stopInstance(id: number): Promise<void> {
     await this.request("PUT", `/instances/${id}/`, { state: "stopped" });
+  }
+
+  async startInstance(id: number): Promise<void> {
+    await this.request("PUT", `/instances/${id}/`, { state: "running" });
   }
 
   async destroyInstance(id: number): Promise<void> {

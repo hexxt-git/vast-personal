@@ -2,7 +2,7 @@
 import React from "react";
 import { render } from "ink";
 import { VastClient } from "./api/vast.ts";
-import { loadConfig, loadSecrets } from "./config/store.ts";
+import { loadConfig, loadSecrets, loadSessionState } from "./config/store.ts";
 import {
   backupActiveVm,
   connectMoonlight,
@@ -12,6 +12,7 @@ import {
   inspectExistingSession,
   provisionAndBoot,
   resolveTargetOffer,
+  resumeStoppedVm,
   runInitWizard,
   waitForVmReady,
 } from "./lifecycle.ts";
@@ -27,6 +28,7 @@ Usage:
   vast-personal init                      Interactive setup wizard
   vast-personal up [machine_id|--fav|--auto] [--disk <gb>]
                                           Rent, provision, and launch Moonlight
+                                          (resumes an existing/stopped VM instead)
   vast-personal down [--force]            Backup via restic and destroy VM
   vast-personal backup                    Run on-demand restic backup
   vast-personal connect                   Re-launch Moonlight against active VM
@@ -125,10 +127,11 @@ async function main() {
 
     if (existing.kind === "ready") {
       if (existing.stopped) {
-        console.error(
-          `Instance #${existing.instance.id} is currently stopped (disk retained). Destroy it with \`vast-personal down --force\` before renting a new VM.`,
-        );
-        process.exit(1);
+        console.log(`Instance #${existing.instance.id} is stopped (disk retained). Starting it...`);
+        const { host } = await resumeStoppedVm(vast, cfg, secrets, existing.state, logProgress);
+        const res = await connectMoonlight(vast, cfg, host);
+        await runPostStreamTeardown(vast, cfg.teardown_seconds, res);
+        return;
       }
       console.log(`Instance #${existing.instance.id} is already running. Connecting...`);
       const res = await connectMoonlight(vast, cfg, existing.host);
@@ -146,6 +149,7 @@ async function main() {
 
     const upArgs = args.slice(1);
     const diskFlagIdx = upArgs.indexOf("--disk");
+    const diskValueIdx = diskFlagIdx === -1 ? -1 : diskFlagIdx + 1;
     let effectiveCfg = cfg;
     if (diskFlagIdx !== -1) {
       const diskVal = Math.round(Number(upArgs[diskFlagIdx + 1]));
@@ -160,7 +164,7 @@ async function main() {
       };
     }
 
-    const arg = upArgs.find((a, idx) => a !== "--disk" && idx !== diskFlagIdx + 1);
+    const arg = upArgs.find((a, idx) => a !== "--disk" && idx !== diskValueIdx);
     const target =
       arg === "--fav"
         ? { favOnly: true }
@@ -245,5 +249,12 @@ async function main() {
 
 main().catch((err) => {
   console.error(err instanceof Error ? err.message : String(err));
+  const cmd = process.argv[2];
+  const state = cmd === "up" || cmd === "connect" ? loadSessionState() : null;
+  if (state) {
+    console.error(
+      `\nInstance #${state.instance_id} may still be running (and billing). Inspect with \`vast-personal status\` / \`vast-personal logs\`, resume with \`vast-personal up\`, or destroy with \`vast-personal down [--force]\`.`,
+    );
+  }
   process.exit(1);
 });

@@ -9,6 +9,7 @@ import {
   downActiveVm,
   inspectExistingSession,
   provisionAndBoot,
+  resumeStoppedVm,
   waitForVmReady,
   type BootProgress,
 } from "../lifecycle.ts";
@@ -153,6 +154,8 @@ export function App({ vast, initialConfig, secrets }: Props) {
 
   const handleLaunch = useCallback(
     (offer: VastOffer) => {
+      // Ink may deliver a second keypress before re-render; never start two rentals.
+      if (bootAbortRef.current) return;
       void runBootTask(`Renting offer #${offer.id}...`, (onProgress, signal) =>
         provisionAndBoot(vast, cfg, secrets, offer, onProgress, signal),
       );
@@ -164,6 +167,16 @@ export function App({ vast, initialConfig, secrets }: Props) {
     (state: SessionState) => {
       void runBootTask(`Reconnecting to instance #${state.instance_id}...`, (onProgress, signal) =>
         waitForVmReady(vast, cfg, secrets, state, onProgress, signal),
+      );
+    },
+    [vast, cfg, secrets, runBootTask],
+  );
+
+  const resumeStopped = useCallback(
+    (state: SessionState) => {
+      if (bootAbortRef.current) return;
+      void runBootTask(`Starting stopped instance #${state.instance_id}...`, (onProgress, signal) =>
+        resumeStoppedVm(vast, cfg, secrets, state, onProgress, signal),
       );
     },
     [vast, cfg, secrets, runBootTask],
@@ -242,6 +255,7 @@ export function App({ vast, initialConfig, secrets }: Props) {
     if (overlay.kind === "boot") {
       if (overlay.error && (key.escape || key.return)) {
         setOverlay({ kind: "none" });
+        setTab("active");
       } else if (!overlay.error && key.escape) {
         bootAbortRef.current?.abort();
         setOverlay({ kind: "none" });
@@ -251,6 +265,7 @@ export function App({ vast, initialConfig, secrets }: Props) {
     }
     if (overlay.kind === "destroying" && overlay.error && (key.escape || key.return)) {
       setOverlay({ kind: "none" });
+      setTab("active");
       return;
     }
     if (overlay.kind !== "none" || inputLocked) return;
@@ -390,6 +405,7 @@ export function App({ vast, initialConfig, secrets }: Props) {
           vast={vast}
           cfg={cfg}
           onConnect={startStream}
+          onResume={resumeStopped}
           onInputLockChange={setInputLocked}
           active={mainActive}
         />

@@ -42,6 +42,8 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:\${PAT
 
 STAGE_FILE="/tmp/vast-personal-stage"
 RESTORED_FLAG="/tmp/vast-personal-restored"
+# Survives reboots (unlike /tmp): once the disk holds restored state, a restart must not restore over it
+DISK_RESTORED_FLAG="/var/lib/vast-personal/disk-restored"
 LOG_FILE="/tmp/vast-personal-onstart.log"
 exec > >(tee -a "$LOG_FILE") 2>&1
 
@@ -271,6 +273,10 @@ chown "$VM_USER:$VM_GROUP" "$VM_HOME" "$VM_HOME/.config" 2>/dev/null || true
 chown -R "$VM_USER:$VM_GROUP" "$VM_HOME/.config/restic"
 
 CAT_RC=0
+CAT_OUT=""
+if [ -f "$DISK_RESTORED_FLAG" ]; then
+  printf '[vast-personal] disk already restored on a previous boot — skipping restic restore\\n'
+else
 CAT_OUT=$(su - "$VM_USER" -c 'export PATH="/usr/local/bin:$PATH"; set -a; . ~/.config/restic/env; set +a; restic cat config' 2>&1) || CAT_RC=$?
 
 if [ "$CAT_RC" -ne 0 ] && printf '%s' "$CAT_OUT" | grep -qiE 'Access Denied|AccessDenied|InvalidAccessKeyId|SignatureDoesNotMatch|403|Forbidden'; then
@@ -319,6 +325,9 @@ else
   printf 'error:restic repo check failed (exit %s): %s\\n' "$CAT_RC" "$CAT_ONE_LINE" > "$STAGE_FILE"
   printf '[vast-personal] ERROR: restic repo check failed (exit %s): %s\\n' "$CAT_RC" "$CAT_ONE_LINE"
   exit "$CAT_RC"
+fi
+install -d -m 755 "$(dirname "$DISK_RESTORED_FLAG")"
+touch "$DISK_RESTORED_FLAG"
 fi
 
 touch "$RESTORED_FLAG"

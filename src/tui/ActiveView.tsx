@@ -1,12 +1,13 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Box, Text, useInput } from "ink";
 import type { VastClient } from "../api/vast.ts";
-import type { Config } from "../config/schema.ts";
+import type { Config, SessionState } from "../config/schema.ts";
 import {
   backupActiveVm,
   downActiveVm,
   formatDuration,
   getActiveStatus,
+  isStoppedInstance,
   mapAgentStage,
   type ActiveStatusInfo,
   type BootProgress,
@@ -17,14 +18,17 @@ interface Props {
   vast: VastClient;
   cfg: Config;
   onConnect: (host: string) => void;
+  onResume: (state: SessionState) => void;
   onInputLockChange: (locked: boolean) => void;
   active: boolean;
 }
 
-export function ActiveView({ vast, cfg, onConnect, onInputLockChange, active }: Props) {
+type ConfirmAction = "destroy" | "force_destroy" | "stop";
+
+export function ActiveView({ vast, cfg, onConnect, onResume, onInputLockChange, active }: Props) {
   const [info, setInfo] = useState<ActiveStatusInfo | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  const [confirmAction, setConfirmAction] = useState<"destroy" | "stop" | null>(null);
+  const [confirmAction, setConfirmAction] = useState<ConfirmAction | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -33,25 +37,46 @@ export function ActiveView({ vast, cfg, onConnect, onInputLockChange, active }: 
     return () => onInputLockChange(false);
   }, [busy, confirmAction, onInputLockChange]);
 
-  const refresh = useCallback(async () => {
-    try {
-      const st = await getActiveStatus(vast, cfg);
-      setInfo(st);
-      setError(null);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    }
-  }, [vast, cfg]);
+  const refreshSeq = useRef(0);
+  const inFlight = useRef(false);
+  useEffect(
+    () => () => {
+      refreshSeq.current++;
+    },
+    [],
+  );
+
+  // Polls can take longer than the interval (agent/ping timeouts); skip overlapping ticks and
+  // drop results superseded by a forced refresh so stale status never overwrites fresh status.
+  const refresh = useCallback(
+    async (force = false) => {
+      if (inFlight.current && !force) return;
+      inFlight.current = true;
+      const seq = ++refreshSeq.current;
+      try {
+        const st = await getActiveStatus(vast, cfg);
+        if (seq !== refreshSeq.current) return;
+        setInfo(st);
+        setError(null);
+      } catch (e) {
+        if (seq !== refreshSeq.current) return;
+        setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (seq === refreshSeq.current) inFlight.current = false;
+      }
+    },
+    [vast, cfg],
+  );
 
   const inst = info?.instance ?? null;
   const isRunning = inst?.actual_status?.toLowerCase() === "running";
-  const isStopped = inst?.intended_status?.toLowerCase() === "stopped" && !isRunning;
+  const isStopped = Boolean(inst && isStoppedInstance(inst));
   const canConnect = Boolean(isRunning && info?.agent?.stage === "ready" && info?.agent?.sunshine_ready);
   const isBooting = Boolean(inst && !isStopped && !canConnect);
 
   useEffect(() => {
-    refresh();
-    const timer = setInterval(refresh, isBooting ? 3000 : 5000);
+    refresh(true);
+    const timer = setInterval(() => refresh(), isBooting ? 3000 : 5000);
     return () => clearInterval(timer);
   }, [refresh, isBooting]);
 
@@ -64,14 +89,15 @@ export function ActiveView({ vast, cfg, onConnect, onInputLockChange, active }: 
         if (k === "y") {
           const action = confirmAction;
           setConfirmAction(null);
-          if (action === "destroy") {
-            setBusy("Backing up & destroying VM...");
+          if (action === "destroy" || action === "force_destroy") {
+            const force = action === "force_destroy";
+            setBusy(force ? "Destroying VM (no backup)..." : "Backing up & destroying VM...");
             setMessage(null);
             setError(null);
-            downActiveVm(vast, cfg, { onLog: (m) => setBusy(m) })
-              .then(({ instanceId }) => {
-                setMessage(`Instance #${instanceId} backed up and destroyed.`);
-                return refresh();
+            downActiveVm(vast, cfg, { force, onLog: (m) => setBusy(m) })
+              .then(({ instanceId, backedUp }) => {
+                setMessage(`Instance #${instanceId} ${backedUp ? "backed up and " : ""}destroyed.`);
+                return refresh(true);
               })
               .catch((e) => setError(e instanceof Error ? e.message : String(e)))
               .finally(() => setBusy(null));
@@ -83,7 +109,7 @@ export function ActiveView({ vast, cfg, onConnect, onInputLockChange, active }: 
               .stopInstance(inst.id)
               .then(() => {
                 setMessage(`Instance #${inst.id} stopped (disk retained).`);
-                return refresh();
+                return refresh(true);
               })
               .catch((e) => setError(e instanceof Error ? e.message : String(e)))
               .finally(() => setBusy(null));
@@ -122,12 +148,27 @@ export function ActiveView({ vast, cfg, onConnect, onInputLockChange, active }: 
           })
           .catch((e) => setError(e instanceof Error ? e.message : String(e)))
           .finally(() => setBusy(null));
-      } else if (k === "d") {
+      } else if (input === "d") {
         setConfirmAction("destroy");
+      } else if (input === "D") {
+        setConfirmAction("force_destroy");
+      } else if (k === "s") {
+        if (!isStopped) {
+          setError("VM is not stopped.");
+        } else if (!info.state) {
+          setError("No local session (agent token) for this VM; start it from the Vast console.");
+        } else {
+          setError(null);
+          onResume(info.state);
+        }
       } else if (k === "x") {
+        if (isStopped) {
+          setError("VM is already stopped.");
+          return;
+        }
         setConfirmAction("stop");
       } else if (k === "r") {
-        refresh();
+        refresh(true);
       }
     },
     { isActive: active },
@@ -206,8 +247,13 @@ export function ActiveView({ vast, cfg, onConnect, onInputLockChange, active }: 
           [c] Connect{canConnect ? "" : " (waiting for Sunshine)"}
         </Text>
         <Text color={isRunning && info.agent ? "cyan" : "gray"}>[b] Backup</Text>
-        <Text color="cyan">[d] Backup &amp; Destroy</Text>
-        <Text color="cyan">[x] Stop (Keep Disk)</Text>
+        <Text color={isStopped ? "gray" : "cyan"}>[d] Backup &amp; Destroy</Text>
+        <Text color="cyan">[D] Destroy (no backup)</Text>
+        {isStopped ? (
+          <Text color="cyan">[s] Start</Text>
+        ) : (
+          <Text color="cyan">[x] Stop (Keep Disk)</Text>
+        )}
         <Text color="cyan">[r] Refresh</Text>
       </Box>
 
@@ -216,7 +262,9 @@ export function ActiveView({ vast, cfg, onConnect, onInputLockChange, active }: 
           <Text color="yellow" bold>
             {confirmAction === "destroy"
               ? `Confirm restic backup & destroy of #${inst.id}? [y] Yes  [n / Esc] Cancel`
-              : `Confirm stopping #${inst.id} (keeps disk, stops compute billing)? [y] Yes  [n / Esc] Cancel`}
+              : confirmAction === "force_destroy"
+                ? `Destroy #${inst.id} WITHOUT backup? Unsaved changes since the last snapshot are lost. [y] Yes  [n / Esc] Cancel`
+                : `Confirm stopping #${inst.id} (keeps disk, stops compute billing)? [y] Yes  [n / Esc] Cancel`}
           </Text>
         </Box>
       )}

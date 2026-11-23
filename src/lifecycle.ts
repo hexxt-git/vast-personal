@@ -57,6 +57,62 @@ export interface BootProgress {
 
 const FATAL_VAST_STATES = new Set(["exited", "offline", "unknown"]);
 const SUNSHINE_PORT = 47989;
+const MAX_CONSECUTIVE_API_ERRORS = 5;
+const MISSING_CONFIRMATIONS = 3;
+
+function errMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * Vast occasionally returns `instances: null` transiently; only treat an instance as gone
+ * (and drop its agent token) after several consecutive misses.
+ */
+class MissingTracker {
+  private misses = 0;
+  constructor(private readonly instanceId: number) {}
+
+  observe(instance: VastInstance | null): void {
+    if (instance) {
+      this.misses = 0;
+      return;
+    }
+    this.misses++;
+    debugLog("boot.instance_missing", { instanceId: this.instanceId, misses: this.misses });
+    if (this.misses >= MISSING_CONFIRMATIONS) {
+      clearSessionStateFor(this.instanceId);
+      throw new Error(`Instance #${this.instanceId} no longer exists on Vast.ai.`);
+    }
+  }
+}
+
+function patchSessionStateFor(instanceId: number, patch: Partial<SessionState>): void {
+  const current = loadSessionState();
+  if (current?.instance_id === instanceId) saveSessionState({ ...current, ...patch });
+}
+
+/**
+ * Auto-destroys a VM that failed before ever becoming ready (nothing to lose). A VM that was
+ * provisioned before may hold unsaved work, so it is left alone.
+ */
+async function destroyFailedBoot(vast: VastClient, state: SessionState): Promise<string> {
+  const current = loadSessionState();
+  const provisioned = state.provisioned || (current?.instance_id === state.instance_id && current.provisioned);
+  if (provisioned) return " — NOT destroyed (it may hold unsaved work)";
+  try {
+    await vast.destroyInstance(state.instance_id);
+  } catch (err) {
+    debugLog("boot.auto_destroy_failed", { instanceId: state.instance_id, error: errMessage(err) });
+    return ` — auto-destroy FAILED (${errMessage(err)}); run \`vast-personal down --force\``;
+  }
+  clearSessionStateFor(state.instance_id);
+  return " and was destroyed";
+}
+
+/** Only clears state.json if it still belongs to `instanceId` (never wipe a newer session's token). */
+function clearSessionStateFor(instanceId: number): void {
+  if (loadSessionState()?.instance_id === instanceId) clearSessionState();
+}
 
 function getVastBootError(inst: VastInstance): string | null {
   const msg = inst.status_msg?.trim();
@@ -151,15 +207,26 @@ export async function waitForVmReady(
   let instance: VastInstance | null = null;
   let lastLoggedPoll = "";
   const bootDeadline = Date.now() + 10 * 60_000;
+  const missing = new MissingTracker(instanceId);
+  let apiErrors = 0;
 
   while (Date.now() < bootDeadline) {
     if (signal?.aborted) throw new Error("Cancelled");
-    instance = await vast.getInstance(instanceId);
-    if (!instance) {
-      debugLog("boot.instance_missing", { instanceId });
-      clearSessionState();
-      throw new Error(`Instance #${instanceId} no longer exists on Vast.ai.`);
+    try {
+      instance = await vast.getInstance(instanceId);
+      apiErrors = 0;
+    } catch (err) {
+      if (++apiErrors >= MAX_CONSECUTIVE_API_ERRORS) throw err;
+      debugLog("boot.vast_poll_error", { instanceId, error: errMessage(err) });
+      await sleep(3000, signal);
+      continue;
     }
+    if (!instance) {
+      missing.observe(null);
+      await sleep(3000, signal);
+      continue;
+    }
+    missing.observe(instance);
 
     const status = instance.actual_status?.toLowerCase() ?? "";
     const curState = instance.cur_state?.toLowerCase() ?? "";
@@ -184,20 +251,22 @@ export async function waitForVmReady(
     const bootErr = getVastBootError(instance);
     if (bootErr) {
       debugLog("boot.fatal_msg", { instanceId, bootErr, actual_status: status, intended_status: intended });
-      await vast.destroyInstance(instanceId).catch(() => {});
-      clearSessionState();
-      throw new Error(`Instance #${instanceId} failed to boot (${bootErr}) and was destroyed.`);
+      throw new Error(
+        `Instance #${instanceId} failed to boot (${bootErr})${await destroyFailedBoot(vast, state)}.`,
+      );
+    }
+
+    if (intended === "stopped") {
+      debugLog("boot.stopped", { instanceId, status, statusMsg });
+      throw new Error(
+        `Instance #${instanceId} is stopped (${status || "no status"}${statusMsg ? `: ${statusMsg}` : ""}). Start it from [3] Active VM / \`vast-personal up\`, or destroy it.`,
+      );
     }
 
     if (FATAL_VAST_STATES.has(status)) {
-      if (intended === "stopped" && status === "exited") {
-        throw new Error(`Instance #${instanceId} is stopped.`);
-      }
       debugLog("boot.fatal_state", { instanceId, status, intended, statusMsg });
-      await vast.destroyInstance(instanceId).catch(() => {});
-      clearSessionState();
       throw new Error(
-        `Instance #${instanceId} entered "${status}" state (${statusMsg || "no details"}) and was destroyed.`,
+        `Instance #${instanceId} entered "${status}" state (${statusMsg || "no details"})${await destroyFailedBoot(vast, state)}.`,
       );
     }
 
@@ -292,16 +361,21 @@ export async function waitForVmReady(
     // Periodically verify Vast instance is still running during apt/restic/nix provisioning
     if (Date.now() - lastVastHealthCheck >= 30_000) {
       lastVastHealthCheck = Date.now();
-      const fresh = await vast.getInstance(instanceId).catch(() => null);
-      if (!fresh) {
-        clearSessionState();
-        throw new Error(`Instance #${instanceId} disappeared from Vast.ai during provisioning.`);
+      let fresh: VastInstance | null | undefined;
+      try {
+        fresh = await vast.getInstance(instanceId);
+      } catch (err) {
+        debugLog("boot.health_check_error", { instanceId, error: errMessage(err) });
       }
-      const stLower = fresh.actual_status?.toLowerCase() ?? "";
-      if (FATAL_VAST_STATES.has(stLower)) {
+      if (fresh !== undefined) missing.observe(fresh);
+      const stLower = fresh?.actual_status?.toLowerCase() ?? "";
+      if (fresh?.intended_status?.toLowerCase() === "stopped") {
+        throw new Error(`Instance #${instanceId} was stopped during provisioning.`);
+      }
+      if (fresh && FATAL_VAST_STATES.has(stLower)) {
         debugLog("boot.died_mid_provision", { instanceId, status: stLower, msg: fresh.status_msg });
         throw new Error(
-          `Instance #${instanceId} stopped unexpectedly during provisioning (${stLower}: ${fresh.status_msg || "no details"}).`,
+          `Instance #${instanceId} stopped unexpectedly during provisioning (${stLower}: ${fresh.status_msg || "no details"}) — NOT destroyed.`,
         );
       }
     }
@@ -349,7 +423,7 @@ export async function waitForVmReady(
         gotStatus = true;
         if (!verifiedHost) {
           verifiedHost = host;
-          saveSessionState({ ...state, agent_host: verifiedHost });
+          patchSessionStateFor(instanceId, { agent_host: verifiedHost });
           debugLog("boot.agent_verified", { instanceId, host: verifiedHost });
         }
         const snap = `${st.stage}|${st.sunshine_ready}|${st.error ?? ""}`;
@@ -379,6 +453,7 @@ export async function waitForVmReady(
               instanceId,
               logTail: st.log_tail,
             });
+            patchSessionStateFor(instanceId, { provisioned: true });
             return { instanceId, host: verifiedHost, agentToken };
           }
           onProgress({
@@ -430,14 +505,16 @@ export async function provisionAndBoot(
   // Never overwrite state.json while an existing VM is still alive (would lose its agent_token!)
   const existingState = loadSessionState();
   if (existingState) {
-    const alive = await vast.getInstance(existingState.instance_id).catch(() => null);
+    // Must not swallow API errors here: treating a blip as "gone" would rent a second VM.
+    const alive = await vast.getInstance(existingState.instance_id);
     if (alive) {
       throw new Error(
         `Instance #${existingState.instance_id} is still active. Back up & destroy it before renting another VM.`,
       );
     }
-    clearSessionState();
+    clearSessionStateFor(existingState.instance_id);
   }
+  if (signal?.aborted) throw new Error("Cancelled");
 
   onProgress({
     stage: "renting",
@@ -492,21 +569,17 @@ export async function inspectExistingSession(
   const state = loadSessionState();
   if (!state) return { kind: "none" };
 
-  const instance = await vast.getInstance(state.instance_id).catch(() => null);
+  const instance = await vast.getInstance(state.instance_id);
   if (!instance) {
-    clearSessionState();
+    clearSessionStateFor(state.instance_id);
     return { kind: "none" };
   }
 
-  const host = await resolveVmHost(cfg, state, instance);
-  const actual = instance.actual_status?.toLowerCase() ?? "";
-  if (
-    instance.intended_status?.toLowerCase() === "stopped" &&
-    (actual === "exited" || actual === "stopped") &&
-    !getVastBootError(instance)
-  ) {
-    return { kind: "ready", state, instance, host, stopped: true };
+  if (isStoppedInstance(instance)) {
+    return { kind: "ready", state, instance, host: state.agent_host ?? cfg.hostname, stopped: true };
   }
+
+  const host = await resolveVmHost(cfg, state, instance);
 
   if (instance.actual_status?.toLowerCase() === "running") {
     const agent = new VmAgentClient(host, cfg.agent_port, state.agent_token);
@@ -525,7 +598,7 @@ export async function findActiveInstance(vast: VastClient): Promise<{
 }> {
   const state = loadSessionState();
   if (state) {
-    const inst = await vast.getInstance(state.instance_id).catch(() => null);
+    const inst = await vast.getInstance(state.instance_id);
     if (inst) return { instance: inst, state };
   }
   const list = await vast.listInstances();
@@ -540,24 +613,79 @@ export async function resolveVmHost(
   instance: VastInstance | null,
 ): Promise<string> {
   if (cfg.host_override) return cfg.host_override;
-  if (state?.agent_host) return state.agent_host;
+  // The cached host goes stale when Tailscale re-registers the VM (e.g. after stop/start), so verify it.
+  if (state?.agent_host) {
+    const ok = await new VmAgentClient(state.agent_host, cfg.agent_port, state.agent_token)
+      .getStatus(1500)
+      .then(() => true)
+      .catch(() => false);
+    if (ok) return state.agent_host;
+  }
   const peers = await getTailscalePeers(cfg.hostname, cfg.paths.tailscale);
   if (state?.agent_token) {
     for (const p of peers) {
-      if (!p.online || !p.ip) continue;
+      if (!p.online || !p.ip || p.ip === state.agent_host) continue;
       const ok = await new VmAgentClient(p.ip, cfg.agent_port, state.agent_token)
         .getStatus(1500)
         .then(() => true)
         .catch(() => false);
       if (ok) {
-        saveSessionState({ ...state, agent_host: p.ip });
+        patchSessionStateFor(state.instance_id, { agent_host: p.ip });
         return p.ip;
       }
     }
   }
+  if (state?.agent_host) return state.agent_host;
   const firstOnline = peers.find((p) => p.online && p.ip);
   if (firstOnline?.ip) return firstOnline.ip;
   return instance?.public_ipaddr || cfg.hostname;
+}
+
+export function isStoppedInstance(instance: VastInstance): boolean {
+  return (
+    instance.intended_status?.toLowerCase() === "stopped" &&
+    instance.actual_status?.toLowerCase() !== "running"
+  );
+}
+
+/** Starts a stopped VM (disk retained) and waits until Sunshine is reachable again. */
+export async function resumeStoppedVm(
+  vast: VastClient,
+  cfg: Config,
+  secrets: Secrets,
+  state: SessionState,
+  onProgress: (p: BootProgress) => void,
+  signal?: AbortSignal,
+): Promise<{ instanceId: number; host: string; agentToken: string }> {
+  const instanceId = state.instance_id;
+  onProgress({ stage: "booting", detail: `Starting stopped instance #${instanceId}...`, instanceId });
+  await vast.startInstance(instanceId);
+
+  // Right after a start request Vast still reports the old actual_status ("exited"/"stopped") for a
+  // while, which waitForVmReady would treat as fatal.
+  const deadline = Date.now() + 5 * 60_000;
+  for (;;) {
+    const inst = await vast.getInstance(instanceId);
+    if (!inst) {
+      clearSessionStateFor(instanceId);
+      throw new Error(`Instance #${instanceId} no longer exists on Vast.ai.`);
+    }
+    const actual = inst.actual_status?.toLowerCase() ?? "";
+    const intended = inst.intended_status?.toLowerCase() ?? "";
+    if (intended !== "stopped" && actual !== "exited" && actual !== "stopped") break;
+    if (Date.now() > deadline) {
+      throw new Error(
+        `Instance #${instanceId} did not leave "${actual || "stopped"}" within 5m after start (the GPU may be in use by another renter).`,
+      );
+    }
+    onProgress({
+      stage: "booting",
+      detail: `Instance #${instanceId}: waiting for start (actual=${actual || "null"} intended=${intended || "null"})`,
+      instanceId,
+    });
+    await sleep(3000, signal);
+  }
+  return await waitForVmReady(vast, cfg, secrets, state, onProgress, signal);
 }
 
 export async function backupActiveVm(vast: VastClient, cfg: Config): Promise<AgentBackupResult> {
@@ -565,6 +693,14 @@ export async function backupActiveVm(vast: VastClient, cfg: Config): Promise<Age
   if (!instance) {
     throw new Error("No active Vast.ai instance found.");
   }
+  return await backupInstance(cfg, instance, state);
+}
+
+async function backupInstance(
+  cfg: Config,
+  instance: VastInstance,
+  state: SessionState | null,
+): Promise<AgentBackupResult> {
   if (!state?.agent_token) {
     throw new Error("Missing local agent token in state.json; cannot authenticate to VM agent.");
   }
@@ -580,16 +716,27 @@ export async function downActiveVm(
 ): Promise<{ instanceId: number; backedUp: boolean }> {
   const log = opts.onLog ?? (() => {});
   const { instance, state } = await findActiveInstance(vast);
-  const instanceId = instance?.id ?? state?.instance_id;
-  if (!instanceId) {
+  if (!instance) {
+    const stale = loadSessionState();
+    if (stale) {
+      clearSessionStateFor(stale.instance_id);
+      log(`Instance #${stale.instance_id} no longer exists on Vast.ai; cleared stale local session.`);
+      return { instanceId: stale.instance_id, backedUp: false };
+    }
     throw new Error("No active Vast.ai instance found.");
   }
+  const instanceId = instance.id;
 
   let backedUp = false;
   if (!opts.force) {
+    if (isStoppedInstance(instance)) {
+      throw new Error(
+        `Instance #${instanceId} is stopped, so its agent can't run a backup. Start it first, or destroy without backup (--force).`,
+      );
+    }
     log(`Running restic backup on instance #${instanceId}...`);
     try {
-      const res = await backupActiveVm(vast, cfg);
+      const res = await backupInstance(cfg, instance, state);
       if (!res.ok) {
         throw new Error(
           `Backup failed (exit ${res.exit_code}). Aborting destroy (use --force to override).\n${res.output}`,
@@ -609,7 +756,7 @@ export async function downActiveVm(
 
   log(`Destroying instance #${instanceId}...`);
   await vast.destroyInstance(instanceId);
-  clearSessionState();
+  clearSessionStateFor(instanceId);
   log(`Instance #${instanceId} destroyed.`);
   return { instanceId, backedUp };
 }
@@ -629,7 +776,7 @@ export async function getActiveStatus(vast: VastClient, cfg: Config): Promise<Ac
   const { instance, state } = await findActiveInstance(vast);
   const peers = await getTailscalePeers(cfg.hostname, cfg.paths.tailscale);
   const host = await resolveVmHost(cfg, state, instance);
-  const peer = peers.find((p) => p.ip === host) ?? peers[0] ?? null;
+  const peer = peers.find((p) => p.ip === host) ?? null;
 
   let pingMs: number | null = null;
   if (peer?.online) {

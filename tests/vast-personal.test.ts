@@ -3,7 +3,19 @@ import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { VmAgentClient } from "../src/api/agent.ts";
-import { costPerTb, expandGeolocationFilter, VastClient } from "../src/api/vast.ts";
+import {
+  costPerTb,
+  expandGeolocationFilter,
+  VastClient,
+  type VastOffer,
+} from "../src/api/vast.ts";
+import {
+  downActiveVm,
+  inspectExistingSession,
+  provisionAndBoot,
+  resumeStoppedVm,
+  waitForVmReady,
+} from "../src/lifecycle.ts";
 import {
   clearSessionState,
   configPaths,
@@ -121,6 +133,10 @@ describe("onstart script & embedded Python agent", () => {
     expect(script).toContain("$VM_HOME/.config/restic");
     expect(script).not.toContain("$VM_HOME/.local/share/kscreen\n");
     expect(script).toContain("/tmp/vast-personal-restored");
+    expect(script).toContain('if [ -f "$DISK_RESTORED_FLAG" ]; then');
+    expect(script.indexOf('touch "$DISK_RESTORED_FLAG"')).toBeGreaterThan(
+      script.indexOf("restic restore latest --host vast-vm --target /"),
+    );
     expect(script).toContain("nix-packages.txt");
 
     const dir = makeTempDir();
@@ -266,4 +282,190 @@ describe("VM HTTP agent client & Vast helpers", () => {
     expect(expandGeolocationFilter("fr, es, it")).toEqual(["FR", "ES", "IT"]);
     expect(expandGeolocationFilter("   ")).toEqual([]);
   });
+});
+
+describe("session state transitions", () => {
+  const cfg = () => loadConfig();
+  const secrets = {
+    VAST_API_KEY: "k",
+    TS_AUTHKEY: "",
+    AWS_ACCESS_KEY_ID: "a",
+    AWS_SECRET_ACCESS_KEY: "s",
+    RESTIC_REPOSITORY: "s3:https://example.com/b",
+    RESTIC_PASSWORD: "p",
+  };
+  const baseState = {
+    instance_id: 7,
+    agent_token: "tok",
+    started_at: "2026-01-01T00:00:00.000Z",
+  };
+  const offer = { id: 1, machine_id: 2, gpu_name: "X", dph_total: 0.1 } as unknown as VastOffer;
+
+  function fakeVast(overrides: Partial<Record<keyof VastClient, unknown>>): VastClient {
+    return {
+      getInstance: async () => null,
+      listInstances: async () => [],
+      rentOffer: async () => {
+        throw new Error("rentOffer must not be called");
+      },
+      destroyInstance: async () => {},
+      getInstanceLogs: async () => null,
+      ...overrides,
+    } as unknown as VastClient;
+  }
+
+  test("provisionAndBoot keeps state and does not rent when Vast API errors", async () => {
+    process.env.VAST_PERSONAL_CONFIG_DIR = makeTempDir();
+    saveSessionState(baseState);
+    const vast = fakeVast({
+      getInstance: async () => {
+        throw new Error("Vast API GET failed (502)");
+      },
+    });
+    await expect(provisionAndBoot(vast, cfg(), secrets, offer, () => {})).rejects.toThrow("502");
+    expect(loadSessionState()?.agent_token).toBe("tok");
+  });
+
+  test("inspectExistingSession propagates API errors instead of dropping the session", async () => {
+    process.env.VAST_PERSONAL_CONFIG_DIR = makeTempDir();
+    saveSessionState(baseState);
+    const vast = fakeVast({
+      getInstance: async () => {
+        throw new Error("network down");
+      },
+    });
+    await expect(inspectExistingSession(vast, cfg())).rejects.toThrow("network down");
+    expect(loadSessionState()).not.toBeNull();
+  });
+
+  test("downActiveVm clears stale state when the instance is already gone", async () => {
+    process.env.VAST_PERSONAL_CONFIG_DIR = makeTempDir();
+    saveSessionState(baseState);
+    let destroyed = false;
+    const vast = fakeVast({
+      destroyInstance: async () => {
+        destroyed = true;
+      },
+    });
+    const res = await downActiveVm(vast, cfg());
+    expect(res).toEqual({ instanceId: 7, backedUp: false });
+    expect(destroyed).toBe(false);
+    expect(loadSessionState()).toBeNull();
+  });
+
+  test("downActiveVm refuses backup-destroy of a stopped VM but allows --force", async () => {
+    process.env.VAST_PERSONAL_CONFIG_DIR = makeTempDir();
+    saveSessionState(baseState);
+    let destroyed = 0;
+    const vast = fakeVast({
+      getInstance: async () => ({ id: 7, actual_status: "exited", intended_status: "stopped" }),
+      destroyInstance: async () => {
+        destroyed++;
+      },
+    });
+    await expect(downActiveVm(vast, cfg())).rejects.toThrow("is stopped");
+    expect(destroyed).toBe(0);
+    await downActiveVm(vast, cfg(), { force: true });
+    expect(destroyed).toBe(1);
+    expect(loadSessionState()).toBeNull();
+  });
+
+  test("waitForVmReady stops waiting on a stopped instance without destroying it", async () => {
+    process.env.VAST_PERSONAL_CONFIG_DIR = makeTempDir();
+    saveSessionState(baseState);
+    let destroyed = false;
+    const vast = fakeVast({
+      getInstance: async () => ({ id: 7, actual_status: "created", intended_status: "stopped" }),
+      destroyInstance: async () => {
+        destroyed = true;
+      },
+    });
+    await expect(waitForVmReady(vast, cfg(), secrets, baseState, () => {})).rejects.toThrow(
+      "is stopped",
+    );
+    expect(destroyed).toBe(false);
+    expect(loadSessionState()).not.toBeNull();
+  });
+
+  test("boot failure auto-destroys only never-provisioned VMs", async () => {
+    process.env.VAST_PERSONAL_CONFIG_DIR = makeTempDir();
+    const failing = { id: 7, actual_status: "offline", intended_status: "running" };
+
+    saveSessionState({ ...baseState, provisioned: true });
+    let destroyed = 0;
+    const vast = fakeVast({
+      getInstance: async () => failing,
+      destroyInstance: async () => {
+        destroyed++;
+      },
+    });
+    await expect(
+      waitForVmReady(vast, cfg(), secrets, loadSessionState()!, () => {}),
+    ).rejects.toThrow("NOT destroyed");
+    expect(destroyed).toBe(0);
+    expect(loadSessionState()).not.toBeNull();
+
+    saveSessionState(baseState);
+    await expect(waitForVmReady(vast, cfg(), secrets, baseState, () => {})).rejects.toThrow(
+      "was destroyed",
+    );
+    expect(destroyed).toBe(1);
+    expect(loadSessionState()).toBeNull();
+  });
+
+  test("auto-destroy failure keeps state so the VM is not orphaned", async () => {
+    process.env.VAST_PERSONAL_CONFIG_DIR = makeTempDir();
+    saveSessionState(baseState);
+    const vast = fakeVast({
+      getInstance: async () => ({ id: 7, actual_status: "offline", intended_status: "running" }),
+      destroyInstance: async () => {
+        throw new Error("500");
+      },
+    });
+    await expect(waitForVmReady(vast, cfg(), secrets, baseState, () => {})).rejects.toThrow(
+      "auto-destroy FAILED",
+    );
+    expect(loadSessionState()?.instance_id).toBe(7);
+  });
+
+  test("a stale boot task never overwrites a newer session's state", async () => {
+    process.env.VAST_PERSONAL_CONFIG_DIR = makeTempDir();
+    saveSessionState({ ...baseState, instance_id: 99, agent_token: "newer" });
+    const vast = fakeVast({
+      getInstance: async () => ({ id: 7, actual_status: "offline", intended_status: "running" }),
+    });
+    await expect(waitForVmReady(vast, cfg(), secrets, baseState, () => {})).rejects.toThrow();
+    expect(loadSessionState()?.agent_token).toBe("newer");
+  });
+
+  test("resumeStoppedVm tolerates the stale 'exited' status right after start", async () => {
+    process.env.VAST_PERSONAL_CONFIG_DIR = makeTempDir();
+    saveSessionState({ ...baseState, provisioned: true });
+    const seq = [
+      { id: 7, actual_status: "exited", intended_status: "running" },
+      { id: 7, actual_status: "running", intended_status: "running" },
+    ];
+    let started = false;
+    let destroyed = false;
+    const vast = fakeVast({
+      startInstance: async () => {
+        started = true;
+      },
+      getInstance: async () => (seq.length > 1 ? seq.shift() : seq[0]),
+      destroyInstance: async () => {
+        destroyed = true;
+      },
+    });
+    const ac = new AbortController();
+    const stages: string[] = [];
+    await expect(
+      resumeStoppedVm(vast, cfg(), secrets, loadSessionState()!, (p) => {
+        stages.push(p.stage);
+        if (p.stage === "apt") ac.abort();
+      }, ac.signal),
+    ).rejects.toThrow("Cancelled");
+    expect(started).toBe(true);
+    expect(destroyed).toBe(false);
+    expect(stages).toContain("apt");
+  }, 20_000);
 });
