@@ -208,6 +208,7 @@ export function ActiveView({ vast, cfg, onConnect, onResume, onInputLockChange, 
       </Text>
     </Text>
   );
+  const tsProblem = inst && !info.localTailscale.ok ? info.localTailscale.problem : null;
   const warningText = warning && (
     <Text color="yellow" bold>
       ⚠ {warning} — see [4] Account
@@ -237,7 +238,7 @@ export function ActiveView({ vast, cfg, onConnect, onResume, onInputLockChange, 
         ? {
             stage: "apt",
             instanceId: inst.id,
-            detail: `Waiting for VM agent & Tailscale (${info.host})...`,
+            detail: tsProblem ?? `Waiting for VM agent & Tailscale (${info.host})...`,
           }
         : {
             stage: mapAgentStage(info.agent.stage),
@@ -254,6 +255,11 @@ export function ActiveView({ vast, cfg, onConnect, onResume, onInputLockChange, 
         Active VM · #{inst.id} ({inst.actual_status || "starting"})
         {info.state?.instance_id !== inst.id ? " · not tracked by this Mac (no agent token)" : ""}
       </Text>
+      {tsProblem && (
+        <Text color="red" bold>
+          ⚠ {tsProblem}
+        </Text>
+      )}
       {warningText}
 
       {bootProgress && (
@@ -272,7 +278,9 @@ export function ActiveView({ vast, cfg, onConnect, onResume, onInputLockChange, 
         {moneyText}
         <Text>
           Host: <Text bold>{info.host}</Text> · Tailscale:{" "}
-          {info.peer?.online
+          {!info.localTailscale.ok
+            ? `this Mac ${info.localTailscale.state}`
+            : info.peer?.online
             ? `${info.peer.connection}${info.peer.relay ? ` (${info.peer.relay})` : ""}${
                 info.pingMs != null ? ` · ${info.pingMs.toFixed(1)}ms` : ""
               }`

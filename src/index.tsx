@@ -279,7 +279,9 @@ async function main() {
     if (warning) console.log(`WARNING:    ${warning} (see \`vast-personal instances\`)`);
     console.log(
       `Tailscale:  ${
-        st.peer?.online
+        !st.localTailscale.ok
+          ? `THIS MAC: ${st.localTailscale.problem}`
+          : st.peer?.online
           ? `${st.peer.connection}${st.peer.relay ? ` (${st.peer.relay})` : ""} · ${st.host}`
           : "offline / direct"
       }`,

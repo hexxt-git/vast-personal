@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { VmAgentClient } from "../src/api/agent.ts";
 import { parseS3Repository } from "../src/api/assets.ts";
+import { describeLocalTailscale, getTailscaleSnapshot } from "../src/api/tailscale.ts";
 import {
   costPerTb,
   expandGeolocationFilter,
@@ -23,8 +24,10 @@ import {
   destroyInstanceById,
   downActiveVm,
   inspectExistingSession,
+  isTailnetHost,
   listAccountInstances,
   provisionAndBoot,
+  requireLocalTailscale,
   resolveTargetOffer,
   resumeStoppedVm,
   waitForVmReady,
@@ -938,5 +941,65 @@ describe("search near misses", () => {
       f,
     );
     expect(dedup.map((r) => [r.offer.machine_id, r.offer.id])).toEqual([[7, 10], [8, 13]]);
+  });
+});
+
+describe("local tailscale state", () => {
+
+  function fakeTailscale(stdout: string, stderr: string, code: number): string {
+    const dir = mkdtempSync(join(tmpdir(), "vast-personal-ts-"));
+    const bin = join(dir, "tailscale");
+    writeFileSync(bin, `#!/bin/sh\ncat <<'X'\n${stdout}\nX\necho '${stderr}' >&2\nexit ${code}\n`);
+    chmodSync(bin, 0o755);
+    return bin;
+  }
+  const peer = { HostName: "vast-vm", TailscaleIPs: ["100.101.1.2"], Online: true, CurAddr: "1.2.3.4:41641" };
+
+  test("running daemon returns matching peers", async () => {
+    const bin = fakeTailscale(JSON.stringify({ BackendState: "Running", Peer: { a: peer } }), "", 0);
+    const snap = await getTailscaleSnapshot("vast-vm", bin);
+    expect(snap.local.ok).toBe(true);
+    expect(snap.peers.map((p) => p.ip)).toEqual(["100.101.1.2"]);
+  });
+
+  test("stopped daemon reports a problem and hides stale peers", async () => {
+    const bin = fakeTailscale(JSON.stringify({ BackendState: "Stopped", Peer: { a: peer } }), "", 1);
+    const snap = await getTailscaleSnapshot("vast-vm", bin);
+    expect(snap.local).toMatchObject({ ok: false, state: "Stopped" });
+    expect(snap.local.problem).toContain("turned off");
+    expect(snap.peers).toEqual([]);
+  });
+
+  test("closed app (daemon unreachable) is detected", async () => {
+    const bin = fakeTailscale("", "failed to connect to local Tailscale service", 1);
+    const snap = await getTailscaleSnapshot("vast-vm", bin);
+    expect(snap.local).toMatchObject({ ok: false, state: "not running" });
+    expect(snap.local.problem).toContain("open the Tailscale app");
+    expect(snap.local.problem).toContain("failed to connect");
+  });
+
+  test("missing binary", async () => {
+    const snap = await getTailscaleSnapshot("vast-vm", "/nonexistent/tailscale");
+    expect(snap.local.state).toBe("not installed");
+  });
+
+  test("logged out", () => {
+    expect(describeLocalTailscale("NeedsLogin").problem).toContain("logged out");
+  });
+
+  test("requireLocalTailscale blocks only when an auth key is configured", async () => {
+    const bin = fakeTailscale("", "failed to connect", 1);
+    const c = { paths: { tailscale: bin } } as never;
+    await expect(requireLocalTailscale(c, { TS_AUTHKEY: "tskey" } as never)).rejects.toThrow("Nothing was rented");
+    await requireLocalTailscale(c, { TS_AUTHKEY: "" } as never);
+  });
+
+  test("isTailnetHost", () => {
+    const c = { hostname: "vast-vm" } as never;
+    expect(isTailnetHost("100.101.1.2", c)).toBe(true);
+    expect(isTailnetHost("100.12.1.2", c)).toBe(false);
+    expect(isTailnetHost("vast-vm", c)).toBe(true);
+    expect(isTailnetHost("vast-vm.tail1234.ts.net", c)).toBe(true);
+    expect(isTailnetHost("85.12.3.4", c)).toBe(false);
   });
 });

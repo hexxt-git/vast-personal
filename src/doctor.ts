@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { S3Client } from "bun";
 import { parseS3Repository } from "./api/assets.ts";
+import { describeLocalTailscale } from "./api/tailscale.ts";
 import type { VastClient } from "./api/vast.ts";
 import { formatRate, formatRunway, runwayHours, totalBurn } from "./billing.ts";
 import type { Config, Secrets } from "./config/schema.ts";
@@ -114,7 +115,7 @@ export async function runDoctor(vast: VastClient, cfg: Config, secrets: Secrets)
       name: "Tailscale",
       level: backend === "Running" ? "ok" : "warn",
       detail: `${tsBin} · ${backend}`,
-      hint: backend === "Running" ? undefined : "Needs to be up (`tailscale up`) while a VM is in use.",
+      hint: describeLocalTailscale(backend).problem ?? undefined,
     });
   }
   checks.push(

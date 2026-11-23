@@ -10,8 +10,11 @@ import {
 import { launchMoonlight } from "./api/moonlight.ts";
 import {
   checkTcpPort,
+  getLocalTailscale,
   getTailscalePeers,
+  getTailscaleSnapshot,
   pingTailscalePeer,
+  type LocalTailscale,
   type TailscalePeerInfo,
 } from "./api/tailscale.ts";
 import { VastClient, type VastAccount, type VastInstance, type VastOffer } from "./api/vast.ts";
@@ -397,6 +400,18 @@ export async function waitForVmReady(
       }
     }
 
+    const ts = secrets.TS_AUTHKEY ? await getTailscaleSnapshot(cfg.hostname, cfg.paths.tailscale) : null;
+    if (ts && !ts.local.ok) {
+      onProgress({
+        stage: "apt",
+        detail: `${ts.local.problem} The VM keeps booting meanwhile (check #${probeAttempt}).`,
+        instanceId,
+        logTail: vastLogTail.length > 0 ? vastLogTail : undefined,
+      });
+      await sleep(3000, signal);
+      continue;
+    }
+
     const candidates: string[] = [];
     let tsOnlineCount = 0;
     let tsTotalCount = 0;
@@ -405,8 +420,8 @@ export async function waitForVmReady(
     } else {
       if (cfg.host_override) candidates.push(cfg.host_override);
       if (state.agent_host) candidates.push(state.agent_host);
-      if (secrets.TS_AUTHKEY) {
-        const peers = await getTailscalePeers(cfg.hostname, cfg.paths.tailscale);
+      if (ts) {
+        const peers = ts.peers;
         tsTotalCount = peers.length;
         for (const p of peers) {
           if (p.online && p.ip) {
@@ -511,6 +526,20 @@ export async function waitForVmReady(
   );
 }
 
+/**
+ * The VM is only reachable over Tailscale when an auth key is configured, so renting or starting
+ * one while this machine is off the tailnet just bills for a VM nobody can reach.
+ */
+export async function requireLocalTailscale(cfg: Config, secrets: Secrets, signal?: AbortSignal): Promise<void> {
+  if (!secrets.TS_AUTHKEY) return;
+  let local = await getLocalTailscale(cfg.paths.tailscale);
+  for (let i = 0; i < 5 && local.state === "Starting"; i++) {
+    await sleep(2000, signal);
+    local = await getLocalTailscale(cfg.paths.tailscale);
+  }
+  if (!local.ok) throw new Error(`${local.problem} Nothing was rented or started.`);
+}
+
 export async function provisionAndBoot(
   vast: VastClient,
   cfg: Config,
@@ -537,6 +566,8 @@ export async function provisionAndBoot(
     stage: "renting",
     detail: `Offer #${offer.id} (m:${offer.machine_id} · ${offer.gpu_name} · $${offer.dph_total.toFixed(2)}/hr)`,
   });
+
+  await requireLocalTailscale(cfg, secrets, signal);
 
   // Done before renting so a storage problem never leaves a billing VM behind.
   const helperUrl = await publishVmHelper(secrets);
@@ -697,6 +728,7 @@ export async function resumeStoppedVm(
   signal?: AbortSignal,
 ): Promise<{ instanceId: number; host: string; agentToken: string }> {
   const instanceId = state.instance_id;
+  await requireLocalTailscale(cfg, secrets, signal);
   onProgress({ stage: "booting", detail: `Starting stopped instance #${instanceId}...`, instanceId });
   await vast.startInstance(instanceId);
 
@@ -833,6 +865,7 @@ export interface ActiveStatusInfo {
   billedSpend: number | null;
   /** Other instances on the account that are not the one shown (they bill too). */
   others: AccountInstance[];
+  localTailscale: LocalTailscale;
 }
 
 export async function getActiveStatus(vast: VastClient, cfg: Config): Promise<ActiveStatusInfo> {
@@ -844,7 +877,7 @@ export async function getActiveStatus(vast: VastClient, cfg: Config): Promise<Ac
     }),
     listAccountInstances(vast),
   ]);
-  const peers = await getTailscalePeers(cfg.hostname, cfg.paths.tailscale);
+  const { local: localTailscale, peers } = await getTailscaleSnapshot(cfg.hostname, cfg.paths.tailscale);
   const host = await resolveVmHost(cfg, state, instance);
   const peer = peers.find((p) => p.ip === host) ?? null;
 
@@ -880,6 +913,7 @@ export async function getActiveStatus(vast: VastClient, cfg: Config): Promise<Ac
     burn: instance ? currentBurn(instance) : null,
     billedSpend: instance && state?.instance_id === instance.id ? billedSpend(state, account?.credit ?? null) : null,
     others: all.filter((a) => a.instance.id !== instance?.id),
+    localTailscale,
   };
 }
 
@@ -920,6 +954,13 @@ export async function destroyInstanceById(
   return { instanceId, backedUp: false };
 }
 
+/** Tailscale CGNAT range (100.64.0.0/10), MagicDNS names, or the bare VM hostname. */
+export function isTailnetHost(host: string, cfg: Config): boolean {
+  const m = /^100\.(\d+)\./.exec(host);
+  if (m) return Number(m[1]) >= 64 && Number(m[1]) <= 127;
+  return host === cfg.hostname || host.endsWith(".ts.net");
+}
+
 export async function connectMoonlight(
   vast: VastClient,
   cfg: Config,
@@ -938,6 +979,8 @@ export async function connectMoonlight(
   }
   const reachable = await checkTcpPort(host, SUNSHINE_PORT, 2500);
   if (!reachable) {
+    const local = isTailnetHost(host, cfg) ? await getLocalTailscale(cfg.paths.tailscale) : null;
+    if (local && !local.ok) throw new Error(`${local.problem} Can't reach the VM at ${host}.`);
     throw new Error(
       `Sunshine is not reachable yet on ${host}:${SUNSHINE_PORT}. Wait until provisioning finishes.`,
     );
