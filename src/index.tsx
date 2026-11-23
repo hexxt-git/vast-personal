@@ -9,7 +9,9 @@ import {
   downActiveVm,
   formatDuration,
   getActiveStatus,
+  formatSyncSummary,
   inspectExistingSession,
+  openVmWebUi,
   provisionAndBoot,
   resolveTargetOffer,
   resumeStoppedVm,
@@ -30,9 +32,11 @@ Usage:
                                           Rent, provision, and launch Moonlight
                                           (resumes an existing/stopped VM instead)
   vast-personal down [--force]            Backup via restic and destroy VM
-  vast-personal backup                    Run on-demand restic backup
+  vast-personal backup                    Run an on-demand restic sync now
+                                          (the VM also syncs itself every 5 min)
   vast-personal connect                   Re-launch Moonlight against active VM
-  vast-personal status                    Show active VM & Tailscale status
+  vast-personal status                    Show active VM, Tailscale & sync status
+  vast-personal web                       Open the VM status page in a browser
   vast-personal logs                      Fetch Vast.ai console logs for active VM
 `);
 }
@@ -205,6 +209,12 @@ async function main() {
     return;
   }
 
+  if (cmd === "web") {
+    const url = await openVmWebUi(vast, cfg);
+    console.log(`Opened ${url}`);
+    return;
+  }
+
   if (cmd === "logs") {
     const st = await getActiveStatus(vast, cfg);
     if (!st.instance) {
@@ -239,6 +249,7 @@ async function main() {
     console.log(
       `VM Agent:   ${st.agent ? `${st.agent.stage} (Sunshine: ${st.agent.sunshine_ready ? "ready" : "not ready"})` : "unreachable"}`,
     );
+    if (st.agent) console.log(`Sync:       ${formatSyncSummary(st.agent.sync, st.agent.now)}`);
     return;
   }
 

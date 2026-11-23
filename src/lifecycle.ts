@@ -1,7 +1,12 @@
 import { randomBytes } from "node:crypto";
 import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
-import { VmAgentClient, type AgentBackupResult, type AgentStatus } from "./api/agent.ts";
+import {
+  VmAgentClient,
+  type AgentBackupResult,
+  type AgentStatus,
+  type SyncInfo,
+} from "./api/agent.ts";
 import { launchMoonlight } from "./api/moonlight.ts";
 import {
   checkTcpPort,
@@ -27,6 +32,8 @@ import {
   saveSecrets,
   saveSessionState,
 } from "./config/store.ts";
+import { openUrl } from "./platform.ts";
+import { publishVmHelper } from "./api/assets.ts";
 import { buildOnstartScript } from "./scripts/onstart.ts";
 
 export type BootStageKey =
@@ -521,10 +528,15 @@ export async function provisionAndBoot(
     detail: `Offer #${offer.id} (m:${offer.machine_id} · ${offer.gpu_name} · $${offer.dph_total.toFixed(2)}/hr)`,
   });
 
+  // Done before renting so a storage problem never leaves a billing VM behind.
+  const helperUrl = await publishVmHelper(secrets);
+  if (signal?.aborted) throw new Error("Cancelled");
+
   const agentToken = randomBytes(32).toString("hex");
   const onstart = buildOnstartScript({
     hostname: cfg.hostname,
     agentPort: cfg.agent_port,
+    helperUrl,
   });
 
   const env: Record<string, string> = {
@@ -923,6 +935,47 @@ export async function runInitWizard(): Promise<void> {
   } finally {
     rl.close();
   }
+}
+
+function formatBytes(n: number): string {
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  while (Math.abs(n) >= 1024 && i < units.length - 1) {
+    n /= 1024;
+    i++;
+  }
+  return i === 0 ? `${n} B` : `${n.toFixed(1)} ${units[i]}`;
+}
+
+/** One-line VM sync health; `vmNow` is the VM's clock so client clock skew doesn't matter. */
+export function formatSyncSummary(sync: SyncInfo | undefined, vmNow?: number): string {
+  if (!sync) return "unknown (agent predates periodic sync)";
+  const now = vmNow ?? Date.now() / 1000;
+  const ago = (ts: number | undefined) => formatDuration(Math.max(0, Math.round(now - (ts ?? now))));
+  if (!sync.enabled) return "waiting for initial restore";
+  const schedule = `every ${formatDuration(sync.interval_sec)}, ${sync.snapshots.length} snapshots (${sync.retention ?? `last ${sync.keep_last}`})`;
+  if (sync.running) return `syncing now (${sync.running.trigger}, ${ago(sync.running.started_at)}) · ${schedule}`;
+  const last = sync.last_attempt;
+  if (!last) return `no sync yet · ${schedule}`;
+  if (!last.ok) {
+    const lastOk = sync.last_success ? `last ok ${ago(sync.last_success.finished_at)} ago` : "never succeeded";
+    return `FAILING x${sync.consecutive_failures} (${lastOk}): ${last.error ?? "unknown error"}`;
+  }
+  const added = last.data_added != null ? ` (+${formatBytes(last.data_added)})` : "";
+  const stale = sync.healthy ? "" : " · STALE";
+  return `ok ${ago(last.finished_at)} ago${added} · ${schedule}${stale}`;
+}
+
+export async function openVmWebUi(vast: VastClient, cfg: Config): Promise<string> {
+  const { instance, state } = await findActiveInstance(vast);
+  if (!instance) throw new Error("No active Vast.ai instance found.");
+  if (!state?.agent_token) {
+    throw new Error("Missing local agent token in state.json; cannot authenticate to VM agent.");
+  }
+  const host = await resolveVmHost(cfg, state, instance);
+  const url = new VmAgentClient(host, cfg.agent_port, state.agent_token).webUrl();
+  openUrl(url);
+  return `http://${host}:${cfg.agent_port}/`;
 }
 
 export function formatDuration(seconds: number): string {

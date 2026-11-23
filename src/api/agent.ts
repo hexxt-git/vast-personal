@@ -1,9 +1,42 @@
+export interface SyncRun {
+  trigger: string;
+  started_at: number;
+  finished_at?: number;
+  duration?: number;
+  ok?: boolean;
+  exit_code?: number;
+  error?: string;
+  warning?: string;
+  snapshot_id?: string;
+  files_new?: number;
+  files_changed?: number;
+  data_added?: number;
+}
+
+export interface SyncInfo {
+  enabled: boolean;
+  healthy: boolean;
+  interval_sec: number;
+  keep_last: number;
+  retention?: string;
+  running: { trigger: string; started_at: number } | null;
+  last_attempt: SyncRun | null;
+  last_success: SyncRun | null;
+  consecutive_failures: number;
+  snapshots: { id: string; time: string }[];
+  next_at: number | null;
+  last_prune_error?: string | null;
+}
+
 export interface AgentStatus {
   stage: string;
   error: string | null;
   sunshine_ready: boolean;
   restored?: boolean;
   log_tail?: string[];
+  sync?: SyncInfo;
+  /** VM clock (epoch seconds); sync timestamps are relative to it. */
+  now?: number;
 }
 
 export interface AgentBackupResult {
@@ -21,6 +54,11 @@ export class VmAgentClient {
     private readonly token: string,
   ) {
     this.baseUrl = `http://${host}:${port}`;
+  }
+
+  /** Status page URL; the agent swaps the query token for a cookie on first load. */
+  webUrl(): string {
+    return `${this.baseUrl}/?token=${encodeURIComponent(this.token)}`;
   }
 
   async getStatus(timeoutMs = 3000): Promise<AgentStatus> {

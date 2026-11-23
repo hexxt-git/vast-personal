@@ -1,8 +1,18 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { VmAgentClient } from "../src/api/agent.ts";
+import { parseS3Repository } from "../src/api/assets.ts";
 import {
   costPerTb,
   expandGeolocationFilter,
@@ -28,7 +38,17 @@ import {
   saveSessionState,
 } from "../src/config/store.ts";
 import { getConfigDir, resolveMoonlight, resolveTailscale } from "../src/platform.ts";
-import { buildOnstartInnerScript, buildOnstartScript } from "../src/scripts/onstart.ts";
+import {
+  buildOnstartInnerScript,
+  buildOnstartScript,
+} from "../src/scripts/onstart.ts";
+
+const HELPER_PATH = join(import.meta.dir, "../src/scripts/vm_helper.py");
+const ONSTART_OPTS = {
+  hostname: "vast-gpu",
+  agentPort: 47999,
+  helperUrl: "https://r2.example.com/bucket/vast-personal-assets/vm_helper.py?X-Amz-Signature=abc&X-Amz-Expires=604800",
+};
 
 let tempDirs: string[] = [];
 
@@ -109,14 +129,14 @@ describe("config & secrets store", () => {
   });
 });
 
-describe("onstart script & embedded Python agent", () => {
+describe("onstart script & VM helper delivery", () => {
   test("generates single-line POSIX wrapper + valid bash and Python3 syntax", () => {
-    const wrapper = buildOnstartScript({ hostname: "vast-gpu", agentPort: 47999 });
+    const wrapper = buildOnstartScript(ONSTART_OPTS);
     expect(wrapper.startsWith("#!/bin/bash\n")).toBe(true);
     expect(wrapper).toContain("base64 -d | gunzip > /usr/local/bin/vast-personal-onstart.sh");
     expect(wrapper.length).toBeLessThan(12288);
 
-    const script = buildOnstartInnerScript({ hostname: "vast-gpu", agentPort: 47999 });
+    const script = buildOnstartInnerScript(ONSTART_OPTS);
     expect(script).toContain("if ! command -v tailscale");
     expect(script).toContain("if ! command -v sunshine");
     expect(script).toContain("restic cat config");
@@ -132,7 +152,10 @@ describe("onstart script & embedded Python agent", () => {
     );
     expect(script).toContain("$VM_HOME/.config/restic");
     expect(script).not.toContain("$VM_HOME/.local/share/kscreen\n");
-    expect(script).toContain("/tmp/vast-personal-restored");
+    expect(script.indexOf("systemctl enable --now vast-personal-sync.timer")).toBeGreaterThan(
+      script.indexOf('touch "$DISK_RESTORED_FLAG"'),
+    );
+    expect(script).toContain("OnUnitInactiveSec=300s");
     expect(script).toContain('if [ -f "$DISK_RESTORED_FLAG" ]; then');
     expect(script.indexOf('touch "$DISK_RESTORED_FLAG"')).toBeGreaterThan(
       script.indexOf("restic restore latest --host vast-vm --target /"),
@@ -145,11 +168,7 @@ describe("onstart script & embedded Python agent", () => {
     const bashCheck = Bun.spawnSync(["bash", "-n", shFile]);
     expect(bashCheck.exitCode).toBe(0);
 
-    const pyMatch = script.match(/cat <<'PYEOF' > \/usr\/local\/bin\/vast-personal-agent\.py\n([\s\S]*?)\nPYEOF/);
-    expect(pyMatch).toBeTruthy();
-    const pyFile = join(dir, "agent.py");
-    writeFileSync(pyFile, pyMatch![1]!, "utf8");
-    const pyCheck = Bun.spawnSync(["python3", "-m", "py_compile", pyFile]);
+    const pyCheck = Bun.spawnSync(["python3", "-m", "py_compile", HELPER_PATH]);
     expect(pyCheck.exitCode).toBe(0);
 
     // Verify write_env_kv round-trips tricky characters through POSIX sh
@@ -193,6 +212,73 @@ describe("onstart script & embedded Python agent", () => {
     const savedKsc = Bun.spawnSync(["python3", kscPy, kscDir]);
     expect(savedKsc.exitCode).toBe(0);
     expect(savedKsc.stdout.toString().trim()).toBe("2560 1440 120");
+  });
+});
+
+describe("VM helper download in onstart", () => {
+  test("downloads, verifies the hash, reuses a valid copy, and fails loudly on mismatch", async () => {
+    const dir = makeTempDir();
+    const script = buildOnstartInnerScript(ONSTART_OPTS);
+    const block = script.match(/HELPER=\/usr\/local\/bin\/vast-personal-vm\n[\s\S]*?\n  mv "\$HELPER\.tmp" "\$HELPER"\nfi/);
+    expect(block).toBeTruthy();
+    const helperBody = readFileSync(HELPER_PATH, "utf8");
+    let serve = helperBody;
+    let hits = 0;
+    const server = Bun.serve({
+      port: 0,
+      fetch() {
+        hits++;
+        return new Response(serve);
+      },
+    });
+    const binDir = join(dir, "bin");
+    mkdirSync(binDir);
+    // Async spawn: spawnSync would block the event loop serving the download.
+    const run = () =>
+      Bun.spawn(
+        [
+          "bash",
+          "-c",
+          `set -euo pipefail\nSTAGE_FILE=${dir}/stage\n${block![0]
+            .replaceAll("/usr/local/bin", binDir)
+            .replace(ONSTART_OPTS.helperUrl, `http://127.0.0.1:${server.port}/helper`)}`,
+        ],
+        { stdout: "ignore", stderr: "ignore" },
+      ).exited;
+    try {
+      expect(await run()).toBe(0);
+      expect(readFileSync(join(binDir, "vast-personal-vm"), "utf8")).toBe(helperBody);
+      expect(hits).toBe(1);
+
+      // Reboot after the presigned URL expired: a valid on-disk copy means no download at all.
+      serve = "expired";
+      expect(await run()).toBe(0);
+      expect(hits).toBe(1);
+
+      rmSync(join(binDir, "vast-personal-vm"));
+      serve = helperBody + "\n# tampered";
+      expect(await run()).toBe(1);
+      expect(readFileSync(join(dir, "stage"), "utf8")).toContain("error:VM helper download failed or hash mismatch");
+      expect(existsSync(join(binDir, "vast-personal-vm"))).toBe(false);
+      expect(existsSync(join(binDir, "vast-personal-vm.tmp"))).toBe(false);
+    } finally {
+      server.stop(true);
+    }
+  }, 30_000);
+
+  test("rejects helper URLs that could break out of shell quoting", () => {
+    expect(() => buildOnstartInnerScript({ ...ONSTART_OPTS, helperUrl: "https://x/'; rm -rf / #" })).toThrow();
+    expect(() => buildOnstartInnerScript({ ...ONSTART_OPTS, helperUrl: "http://plain.example" })).toThrow();
+  });
+
+  test("parseS3Repository extracts endpoint and bucket", () => {
+    expect(parseS3Repository("s3:https://acct.r2.cloudflarestorage.com/my-bucket")).toEqual({
+      endpoint: "https://acct.r2.cloudflarestorage.com",
+      bucket: "my-bucket",
+    });
+    expect(parseS3Repository("s3:https://s3.example.com/b/restic/prefix").bucket).toBe("b");
+    expect(() => parseS3Repository("rest:https://host/")).toThrow();
+    expect(() => parseS3Repository("s3:https://endpoint-only.example.com")).toThrow();
   });
 });
 
@@ -468,4 +554,168 @@ describe("session state transitions", () => {
     expect(destroyed).toBe(false);
     expect(stages).toContain("apt");
   }, 20_000);
+});
+
+describe("VM helper (sync, status, HTTP agent)", () => {
+  const FAKE_RESTIC = `#!/bin/bash
+printf '%s|pw=%s|cache=%s\\n' "$*" "$RESTIC_PASSWORD" "$RESTIC_CACHE_DIR" >> "$FAKE_LOG"
+case "$1" in
+  backup)
+    [ -n "\${FAKE_SLEEP:-}" ] && sleep "$FAKE_SLEEP"
+    if [ -n "\${FAKE_FAIL:-}" ]; then
+      echo '{"message_type":"exit_error","code":1,"message":"Fatal: repository unreachable"}' >&2
+      exit 1
+    fi
+    echo '{"message_type":"summary","files_new":2,"files_changed":3,"data_added":2048,"data_added_packed":1024,"snapshot_id":"abc123ff00"}'
+    ;;
+  snapshots)
+    echo '[{"short_id":"old00001","time":"2026-01-01T00:00:00Z"},{"short_id":"abc123ff","time":"2026-01-02T00:00:00Z"}]'
+    ;;
+esac
+exit 0
+`;
+
+  function setup(restored = true) {
+    const dir = makeTempDir();
+    const home = join(dir, "home");
+    mkdirSync(join(home, ".config/restic"), { recursive: true });
+    const restic = join(dir, "restic");
+    writeFileSync(restic, FAKE_RESTIC);
+    chmodSync(restic, 0o755);
+    const resticEnv = join(dir, "restic.env");
+    writeFileSync(
+      resticEnv,
+      `RESTIC_REPOSITORY='s3:https://example.com/b'\nRESTIC_PASSWORD='a'\\''b"c$d e'\n`,
+    );
+    const state = join(dir, "state");
+    mkdirSync(state);
+    if (restored) writeFileSync(join(state, "disk-restored"), "");
+    const env: Record<string, string> = {
+      ...(process.env as Record<string, string>),
+      FAKE_LOG: join(dir, "restic.log"),
+      VAST_PERSONAL_STATE_DIR: state,
+      VAST_PERSONAL_VM_HOME: home,
+      VAST_PERSONAL_RESTIC_BIN: restic,
+      VAST_PERSONAL_RESTIC_ENV: resticEnv,
+      VAST_PERSONAL_RESTIC_CACHE: join(dir, "cache"),
+      VAST_PERSONAL_STAGE_FILE: join(dir, "stage"),
+      VAST_PERSONAL_ONSTART_LOG: join(dir, "onstart.log"),
+      VAST_PERSONAL_AGENT_TOKEN: "tok",
+      VAST_PERSONAL_TRUST_LOCALHOST: "0",
+    };
+    const run = (args: string[], extra: Record<string, string> = {}) => {
+      const p = Bun.spawnSync(["python3", HELPER_PATH, ...args], { env: { ...env, ...extra } });
+      return { code: p.exitCode, out: p.stdout.toString() + p.stderr.toString() };
+    };
+    const resticCalls = () =>
+      existsSync(env.FAKE_LOG!) ? readFileSync(env.FAKE_LOG!, "utf8").trim().split("\n") : [];
+    const status = () => JSON.parse(run(["status", "--json"]).out);
+    return { dir, env, run, resticCalls, status };
+  }
+
+  test("refuses to sync before the initial restore", () => {
+    const h = setup(false);
+    expect(h.run(["sync"]).code).toBe(1);
+    expect(h.run(["sync", "--scheduled"]).code).toBe(0);
+    expect(h.resticCalls()).toEqual([]);
+    expect(h.status().sync.enabled).toBe(false);
+  });
+
+  test("backs up, keeps the last 5, prunes at most hourly, and records status", () => {
+    const h = setup();
+    const first = h.run(["sync", "--scheduled"]);
+    expect(first.code).toBe(0);
+    expect(first.out).toContain("snapshot abc123ff");
+    const calls = h.resticCalls();
+    expect(calls.map((c) => c.split(/[ |]/)[0])).toEqual(["unlock", "backup", "forget", "prune", "snapshots"]);
+    expect(calls[1]).toContain("--host vast-vm");
+    expect(calls[1]).toContain(`|pw=a'b"c$d e|`);
+    expect(calls[2]).toContain(
+      "forget --host vast-vm --keep-last 5 --keep-within-hourly 12h --keep-within-daily 7d",
+    );
+
+    const st = h.status();
+    expect(st.sync.last_success.snapshot_id).toBe("abc123ff00");
+    expect(st.sync.last_success.data_added).toBe(1024);
+    expect(st.sync.last_success.trigger).toBe("scheduled");
+    expect(st.sync.consecutive_failures).toBe(0);
+    expect(st.sync.healthy).toBe(true);
+    expect(st.sync.running).toBeNull();
+    expect(st.sync.snapshots[0].id).toBe("abc123ff");
+
+    expect(h.run(["sync"]).code).toBe(0);
+    expect(h.resticCalls().filter((c) => c.startsWith("prune")).length).toBe(1);
+  });
+
+  test("a failed backup is recorded, skips retention, and keeps the last success", () => {
+    const h = setup();
+    h.run(["sync"]);
+    const before = h.resticCalls().length;
+    const failed = h.run(["sync", "--scheduled"], { FAKE_FAIL: "1" });
+    expect(failed.code).toBe(1);
+    expect(failed.out).toContain("repository unreachable");
+    const newCalls = h.resticCalls().slice(before).map((c) => c.split(/[ |]/)[0]);
+    expect(newCalls).toEqual(["unlock", "backup"]);
+    const st = h.status();
+    expect(st.sync.consecutive_failures).toBe(1);
+    expect(st.sync.last_attempt.ok).toBe(false);
+    expect(st.sync.last_success.snapshot_id).toBe("abc123ff00");
+    expect(st.sync.history.length).toBe(2);
+  });
+
+  test("overlapping scheduled syncs skip instead of running concurrently", async () => {
+    const h = setup();
+    const slow = Bun.spawn(["python3", HELPER_PATH, "sync"], {
+      env: { ...h.env, FAKE_SLEEP: "2" },
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    for (let i = 0; i < 50 && !h.status().sync.running; i++) await Bun.sleep(100);
+    expect(h.status().sync.running.trigger).toBe("cli");
+    const skipped = h.run(["sync", "--scheduled"]);
+    expect(skipped.code).toBe(0);
+    expect(skipped.out).toContain("already in progress");
+    expect(await slow.exited).toBe(0);
+    expect(h.resticCalls().filter((c) => c.startsWith("backup")).length).toBe(1);
+  });
+
+  test("HTTP agent: token auth, cookie handoff, status page, and /backup", async () => {
+    const h = setup();
+    const port = 20000 + Math.floor(Math.random() * 20000);
+    const server = Bun.spawn(["python3", HELPER_PATH, "serve"], {
+      env: { ...h.env, VAST_PERSONAL_AGENT_PORT: String(port) },
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      for (let i = 0; i < 50; i++) {
+        if (await fetch(`${base}/status`).then(() => true, () => false)) break;
+        await Bun.sleep(100);
+      }
+      expect((await fetch(`${base}/status`)).status).toBe(401);
+      const auth = { Authorization: "Bearer tok" };
+      const st = await (await fetch(`${base}/status`, { headers: auth })).json();
+      expect(st.stage).toBe("booting");
+      expect(st.sync.enabled).toBe(true);
+
+      expect((await fetch(`${base}/?token=nope`, { redirect: "manual" })).status).toBe(401);
+      const handoff = await fetch(`${base}/?token=tok`, { redirect: "manual" });
+      expect(handoff.status).toBe(303);
+      const cookie = handoff.headers.get("set-cookie")!.split(";")[0]!;
+      expect(cookie).toBe("vp_token=tok");
+      const page = await fetch(`${base}/`, { headers: { Cookie: cookie } });
+      expect(page.status).toBe(200);
+      expect(await page.text()).toContain("Sync now");
+
+      const backup = await fetch(`${base}/backup`, { method: "POST", headers: auth });
+      expect(backup.status).toBe(200);
+      const res = await backup.json();
+      expect(res.ok).toBe(true);
+      expect(res.exit_code).toBe(0);
+      expect(h.status().sync.last_success.trigger).toBe("manual");
+    } finally {
+      server.kill();
+    }
+  });
 });

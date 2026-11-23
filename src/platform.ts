@@ -42,6 +42,16 @@ export function resolveMoonlight(override?: string): CommandSpec {
   return { bin: "flatpak", prefixArgs: ["run", "com.moonlight_stream.Moonlight"] };
 }
 
+export function openUrl(url: string): void {
+  const cmd =
+    process.platform === "darwin"
+      ? ["open", url]
+      : process.platform === "win32"
+        ? ["cmd", "/c", "start", "", url]
+        : ["xdg-open", url];
+  Bun.spawn(cmd, { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+}
+
 export function resolveTailscale(override?: string): string {
   if (override?.trim()) return override.trim();
   const inPath = Bun.which("tailscale");

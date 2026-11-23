@@ -1,15 +1,27 @@
+import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
+import VM_HELPER_PY from "./vm_helper.py" with { type: "text" };
+
+export { VM_HELPER_PY };
+export const VM_HELPER_SHA256 = createHash("sha256").update(VM_HELPER_PY, "utf8").digest("hex");
 
 export interface OnstartOptions {
   hostname: string;
   agentPort: number;
+  /** Presigned GET URL for vm_helper.py (see api/assets.ts). */
+  helperUrl: string;
+  syncIntervalSec?: number;
+  keepLast?: number;
+  keepHourlyWithin?: string;
+  keepDailyWithin?: string;
 }
 
 /**
  * Generates an idempotent bash onstart script for Vast.ai Ubuntu Desktop VMs.
  *
  * Design notes:
- * - Starts a tiny stdlib Python3 HTTP agent (GET /status, POST /backup) guarded by a Bearer token.
+ * - Installs vm_helper.py as a systemd-supervised agent (status API + page, POST /backup) guarded by a
+ *   Bearer token, plus a timer that syncs the home dir to restic independently of the client.
  * - Starts Tailscale early (right after apt) so the local CLI/TUI can poll live boot progress.
  * - Installs Tailscale and Sunshine only if not already present.
  * - Initializes restic on an empty R2 bucket or restores latest snapshot if one exists.
@@ -17,6 +29,16 @@ export interface OnstartOptions {
 export function buildOnstartInnerScript(opts: OnstartOptions): string {
   const hostname = opts.hostname.replace(/[^a-zA-Z0-9-]/g, "") || "vast-gpu";
   const agentPort = opts.agentPort;
+  if (!/^https:\/\/[^\s']+$/.test(opts.helperUrl)) {
+    throw new Error("helperUrl must be an https URL without quotes or whitespace");
+  }
+  const syncIntervalSec = Math.max(60, Math.round(opts.syncIntervalSec ?? 300));
+  const keepLast = Math.max(1, Math.round(opts.keepLast ?? 5));
+  const keepHourlyWithin = opts.keepHourlyWithin ?? "12h";
+  const keepDailyWithin = opts.keepDailyWithin ?? "7d";
+  for (const d of [keepHourlyWithin, keepDailyWithin]) {
+    if (!/^(\d+[ymdh])+$/.test(d)) throw new Error(`Invalid restic duration "${d}"`);
+  }
 
   return `#!/usr/bin/env bash
 set -euo pipefail
@@ -41,7 +63,6 @@ fi
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:\${PATH:-}"
 
 STAGE_FILE="/tmp/vast-personal-stage"
-RESTORED_FLAG="/tmp/vast-personal-restored"
 # Survives reboots (unlike /tmp): once the disk holds restored state, a restart must not restore over it
 DISK_RESTORED_FLAG="/var/lib/vast-personal/disk-restored"
 LOG_FILE="/tmp/vast-personal-onstart.log"
@@ -69,7 +90,6 @@ write_env_kv() {
   printf "%s='%s'\\n" "$_ek" "$_ev"
 }
 
-rm -f "$RESTORED_FLAG"
 set_stage "apt"
 
 # Detect desktop user, primary group, and home directory dynamically
@@ -83,120 +103,93 @@ VM_HOME=$(getent passwd "$VM_USER" | cut -d: -f6)
 VM_HOME="\${VM_HOME:-/home/$VM_USER}"
 printf '[vast-personal] user=%s group=%s home=%s\\n' "$VM_USER" "$VM_GROUP" "$VM_HOME"
 
-# 1. Start tiny transport-agnostic HTTP agent (GET /status, POST /backup)
-cat <<'PYEOF' > /usr/local/bin/vast-personal-agent.py
-#!/usr/bin/env python3
-import hmac, json, os, re, socket, subprocess, threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-ANSI_RE = re.compile(r"\\x1b\\[[0-9;?]*[A-Za-z]")
-
-TOKEN = os.environ.get("VAST_PERSONAL_AGENT_TOKEN", "")
-PORT = int(os.environ.get("VAST_PERSONAL_AGENT_PORT", "${agentPort}"))
-VM_USER = os.environ.get("VAST_PERSONAL_VM_USER", "user")
-VM_HOME = os.environ.get("VAST_PERSONAL_VM_HOME", "/home/user")
-STAGE_FILE = "/tmp/vast-personal-stage"
-RESTORED_FLAG = "/tmp/vast-personal-restored"
-BACKUP_LOCK = threading.Lock()
-
-def sunshine_listening():
+# 1. VM helper: HTTP agent (status API + page), periodic restic sync, and status CLI.
+#    Supervised by systemd so it keeps running (and syncing) if Tailscale or the client disconnects.
+install -d -m 755 /etc/vast-personal /var/lib/vast-personal
+HELPER=/usr/local/bin/vast-personal-vm
+HELPER_SHA256="${VM_HELPER_SHA256}"
+helper_ok() { [ -f "$1" ] && [ "$(sha256sum "$1" | cut -d' ' -f1)" = "$HELPER_SHA256" ]; }
+# A rebooted VM keeps its copy, so an expired download URL only matters on first boot.
+if ! helper_ok "$HELPER"; then
+  python3 - '${opts.helperUrl}' "$HELPER.tmp" <<'DLEOF' || true
+import sys, time, urllib.request
+for attempt in range(1, 7):
     try:
-        with socket.create_connection(("127.0.0.1", 47989), timeout=0.5):
-            return True
-    except OSError:
-        return False
+        with urllib.request.urlopen(sys.argv[1], timeout=60) as r, open(sys.argv[2], "wb") as f:
+            f.write(r.read())
+        sys.exit(0)
+    except Exception as exc:
+        print("[vast-personal] helper download attempt %d failed: %s" % (attempt, exc), flush=True)
+        time.sleep(3 * attempt)
+sys.exit(1)
+DLEOF
+  if ! helper_ok "$HELPER.tmp"; then
+    rm -f "$HELPER.tmp"
+    printf 'error:VM helper download failed or hash mismatch\n' > "$STAGE_FILE"
+    printf '[vast-personal] ERROR: VM helper download failed or hash mismatch\n'
+    exit 1
+  fi
+  chmod 755 "$HELPER.tmp"
+  mv "$HELPER.tmp" "$HELPER"
+fi
+cat <<CONFEOF > /etc/vast-personal/vm.conf
+VAST_PERSONAL_AGENT_PORT=${agentPort}
+VAST_PERSONAL_VM_HOME=$VM_HOME
+VAST_PERSONAL_SYNC_INTERVAL=${syncIntervalSec}
+VAST_PERSONAL_KEEP_LAST=${keepLast}
+VAST_PERSONAL_KEEP_HOURLY_WITHIN=${keepHourlyWithin}
+VAST_PERSONAL_KEEP_DAILY_WITHIN=${keepDailyWithin}
+CONFEOF
+chmod 644 /etc/vast-personal/vm.conf
+( umask 077; printf 'VAST_PERSONAL_AGENT_TOKEN=%s\\n' "\${VAST_PERSONAL_AGENT_TOKEN:-}" > /etc/vast-personal/agent.env )
 
-def read_stage():
-    try:
-        raw = open(STAGE_FILE, "r", encoding="utf-8").read().strip()
-    except OSError:
-        return "booting", None
-    if raw.startswith("error:"):
-        return "error", raw[6:].strip()
-    return (raw or "booting"), None
+HAVE_SYSTEMD=0
+[ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 && HAVE_SYSTEMD=1
+if [ "$HAVE_SYSTEMD" -eq 1 ]; then
+  cat <<'UNITEOF' > /etc/systemd/system/vast-personal-agent.service
+[Unit]
+Description=vast-personal VM agent
+After=network.target
 
-def read_log_tail(max_lines=8):
-    try:
-        with open("/tmp/vast-personal-onstart.log", "r", encoding="utf-8", errors="replace") as f:
-            lines = [ANSI_RE.sub("", ln).strip() for ln in f.readlines()]
-            lines = [ln for ln in lines if ln]
-        return [ln[:180] for ln in lines[-max_lines:]]
-    except OSError:
-        return []
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/bin/vast-personal-vm serve
+Restart=always
+RestartSec=2
 
-class Handler(BaseHTTPRequestHandler):
-    def log_message(self, fmt, *args):
-        pass
+[Install]
+WantedBy=multi-user.target
+UNITEOF
+  cat <<'UNITEOF' > /etc/systemd/system/vast-personal-sync.service
+[Unit]
+Description=vast-personal restic sync
+Wants=network-online.target
+After=network-online.target
 
-    def _authorized(self):
-        auth = self.headers.get("Authorization", "")
-        expected = f"Bearer {TOKEN}"
-        return bool(TOKEN) and hmac.compare_digest(auth, expected)
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/bin/vast-personal-vm sync --scheduled
+TimeoutStartSec=45min
+Nice=10
+UNITEOF
+  cat <<UNITEOF > /etc/systemd/system/vast-personal-sync.timer
+[Unit]
+Description=vast-personal restic sync timer
 
-    def _send(self, code, payload):
-        body = json.dumps(payload).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+[Timer]
+OnActiveSec=${syncIntervalSec}s
+OnUnitInactiveSec=${syncIntervalSec}s
+AccuracySec=15s
 
-    def do_GET(self):
-        if not self._authorized():
-            return self._send(401, {"error": "unauthorized"})
-        if self.path == "/status":
-            stage, err = read_stage()
-            return self._send(200, {
-                "stage": stage,
-                "error": err,
-                "sunshine_ready": sunshine_listening(),
-                "restored": os.path.exists(RESTORED_FLAG),
-                "log_tail": read_log_tail(),
-            })
-        return self._send(404, {"error": "not_found"})
-
-    def do_POST(self):
-        if not self._authorized():
-            return self._send(401, {"error": "unauthorized"})
-        if self.path != "/backup":
-            return self._send(404, {"error": "not_found"})
-        if not os.path.exists(RESTORED_FLAG):
-            return self._send(409, {
-                "ok": False,
-                "exit_code": -2,
-                "output": "Refusing to backup before initial restic restore/init completed (prevents overwriting snapshots with empty home).",
-            })
-        if not BACKUP_LOCK.acquire(blocking=False):
-            return self._send(409, {"ok": False, "exit_code": -3, "output": "Backup already in progress."})
-        try:
-            cmd = (
-                f'export PATH="/usr/local/bin:$PATH"; '
-                f"set -a; . {VM_HOME}/.config/restic/env; set +a; "
-                f"restic unlock >/dev/null 2>&1 || true; "
-                f"restic backup --host vast-vm "
-                f"--exclude-file {VM_HOME}/.config/restic/excludes {VM_HOME}"
-            )
-            proc = subprocess.run(
-                ["su", "-", VM_USER, "-c", cmd],
-                capture_output=True,
-                text=True,
-                timeout=1800,
-            )
-            output = (proc.stdout + "\\n" + proc.stderr).strip()
-            if proc.returncode in (0, 3):
-                return self._send(200, {"ok": True, "exit_code": 0, "output": output})
-            return self._send(500, {"ok": False, "exit_code": proc.returncode, "output": output})
-        except Exception as exc:
-            return self._send(500, {"ok": False, "exit_code": -1, "output": str(exc)})
-        finally:
-            BACKUP_LOCK.release()
-
-if __name__ == "__main__":
-    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
-PYEOF
-chmod 700 /usr/local/bin/vast-personal-agent.py
-pkill -f /usr/local/bin/vast-personal-agent.py || true
-VAST_PERSONAL_AGENT_PORT="${agentPort}" VAST_PERSONAL_AGENT_TOKEN="\${VAST_PERSONAL_AGENT_TOKEN:-}" VAST_PERSONAL_VM_USER="$VM_USER" VAST_PERSONAL_VM_HOME="$VM_HOME" nohup python3 /usr/local/bin/vast-personal-agent.py </dev/null >/tmp/vast-personal-agent.log 2>&1 &
+[Install]
+WantedBy=timers.target
+UNITEOF
+  systemctl daemon-reload
+  systemctl enable vast-personal-agent.service >/dev/null 2>&1
+  systemctl restart vast-personal-agent.service
+else
+  pkill -f 'vast-personal-agent-loop' || true
+  nohup sh -c 'while true; do python3 /usr/local/bin/vast-personal-vm serve; sleep 2; done' vast-personal-agent-loop </dev/null >/tmp/vast-personal-agent.log 2>&1 &
+fi
 
 # 2. Ensure base tools (only run apt-get if something is actually missing)
 MISSING_PKGS=""
@@ -326,11 +319,16 @@ else
   printf '[vast-personal] ERROR: restic repo check failed (exit %s): %s\\n' "$CAT_RC" "$CAT_ONE_LINE"
   exit "$CAT_RC"
 fi
-install -d -m 755 "$(dirname "$DISK_RESTORED_FLAG")"
 touch "$DISK_RESTORED_FLAG"
 fi
 
-touch "$RESTORED_FLAG"
+# Periodic sync only starts once the home dir holds restored state (the helper re-checks the flag too)
+if [ "$HAVE_SYSTEMD" -eq 1 ]; then
+  systemctl enable --now vast-personal-sync.timer
+else
+  pkill -f 'vast-personal-sync-loop' || true
+  nohup sh -c 'while sleep ${syncIntervalSec}; do python3 /usr/local/bin/vast-personal-vm sync --scheduled; done' vast-personal-sync-loop </dev/null >>/tmp/vast-personal-sync.log 2>&1 &
+fi
 
 # 6. Nix install & package sync
 set_stage "nix_sync"

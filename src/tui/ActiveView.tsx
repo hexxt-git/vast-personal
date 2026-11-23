@@ -6,9 +6,11 @@ import {
   backupActiveVm,
   downActiveVm,
   formatDuration,
+  formatSyncSummary,
   getActiveStatus,
   isStoppedInstance,
   mapAgentStage,
+  openVmWebUi,
   type ActiveStatusInfo,
   type BootProgress,
 } from "../lifecycle.ts";
@@ -167,6 +169,14 @@ export function ActiveView({ vast, cfg, onConnect, onResume, onInputLockChange, 
           return;
         }
         setConfirmAction("stop");
+      } else if (k === "w") {
+        if (!info.agent) {
+          setError("VM agent is not reachable yet.");
+          return;
+        }
+        openVmWebUi(vast, cfg)
+          .then((url) => setMessage(`Opened ${url} in your browser.`))
+          .catch((e) => setError(e instanceof Error ? e.message : String(e)));
       } else if (k === "r") {
         refresh(true);
       }
@@ -240,13 +250,27 @@ export function ActiveView({ vast, cfg, onConnect, onResume, onInputLockChange, 
         <Text>
           VM Agent: {info.agent ? `${info.agent.stage} (Sunshine: ${info.agent.sunshine_ready ? "ready" : "not ready"})` : "unreachable"}
         </Text>
+        {info.agent && (
+          <Text
+            color={
+              info.agent.sync?.last_attempt && !info.agent.sync.last_attempt.ok
+                ? "red"
+                : info.agent.sync?.healthy === false && info.agent.sync.enabled && info.agent.sync.last_attempt
+                  ? "yellow"
+                  : undefined
+            }
+          >
+            Sync: {formatSyncSummary(info.agent.sync, info.agent.now)}
+          </Text>
+        )}
       </Box>
 
       <Box marginTop={1} gap={2}>
         <Text color={canConnect ? "cyan" : "gray"}>
           [c] Connect{canConnect ? "" : " (waiting for Sunshine)"}
         </Text>
-        <Text color={isRunning && info.agent ? "cyan" : "gray"}>[b] Backup</Text>
+        <Text color={isRunning && info.agent ? "cyan" : "gray"}>[b] Sync now</Text>
+        <Text color={info.agent ? "cyan" : "gray"}>[w] Web</Text>
         <Text color={isStopped ? "gray" : "cyan"}>[d] Backup &amp; Destroy</Text>
         <Text color="cyan">[D] Destroy (no backup)</Text>
         {isStopped ? (
