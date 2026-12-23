@@ -73,6 +73,8 @@ LOCK_FILE = os.path.join(STATE_DIR, "sync.lock")
 # Written by onstart once the home dir holds restored (or freshly initialised) state. Syncing
 # before that would make an empty home the newest snapshot.
 DISK_RESTORED_FLAG = os.path.join(STATE_DIR, "disk-restored")
+# Written by onstart once every saved Nix package has been reinstalled on this VM.
+NIX_RESTORED_FLAG = os.path.join(STATE_DIR, "nix-restored")
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 
@@ -130,6 +132,33 @@ def fmt_dur(sec):
     if sec < 3600:
         return "%dm %ds" % (sec // 60, sec % 60)
     return "%dh %dm" % (sec // 3600, (sec % 3600) // 60)
+
+
+# ---------------------------------------------------------------- nix
+
+def save_nix_packages():
+    """Records the Nix profile in the home dir so the next VM can reinstall it (/nix is not backed up)."""
+    manifest = os.path.join(VM_HOME, ".nix-profile", "manifest.json")
+    if not os.path.exists(manifest):  # no profile, or links into a lost /nix: keep the last list
+        return
+    with open(manifest, encoding="utf-8") as f:
+        elements = json.load(f)["elements"].values()
+    packages = {"%s#%s" % (e["originalUrl"], e["attrPath"]) for e in elements if e.get("originalUrl")}
+    state = os.path.join(VM_HOME, ".local", "state", "vast-personal")
+    saved = os.path.join(state, "nix-packages.saved")
+    # Until the restore has fully succeeded, only add: a missing package must not be forgotten.
+    if not os.path.exists(NIX_RESTORED_FLAG) and os.path.exists(saved):
+        with open(saved, encoding="utf-8") as f:
+            packages.update(f.read().split())
+    owner = os.stat(VM_HOME)
+    for d in (os.path.join(VM_HOME, ".local"), os.path.join(VM_HOME, ".local", "state"), state):
+        if not os.path.isdir(d):
+            os.mkdir(d)
+            os.chown(d, owner.st_uid, owner.st_gid)
+    with open(saved + ".tmp", "w", encoding="utf-8") as f:
+        f.write("".join(p + "\n" for p in sorted(packages)))
+    os.chown(saved + ".tmp", owner.st_uid, owner.st_gid)
+    os.replace(saved + ".tmp", saved)
 
 
 # ---------------------------------------------------------------- restic
@@ -266,6 +295,10 @@ def _sync_locked(trigger):
     run = {"trigger": trigger, "started_at": started, "ok": False, "exit_code": -1}
     warnings = []
     try:
+        try:
+            save_nix_packages()
+        except Exception as exc:  # never let this block the backup
+            warnings.append("could not save Nix package list: %s" % exc)
         env = restic_env()
         # Only removes stale locks (dead PIDs / >30 min old), e.g. from a VM destroyed mid-backup.
         run_restic(["unlock"], env, 120)

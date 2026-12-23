@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { VmAgentClient } from "../src/api/agent.ts";
 import { parseS3Repository } from "../src/api/assets.ts";
 import { describeLocalTailscale, getTailscaleSnapshot } from "../src/api/tailscale.ts";
@@ -176,6 +176,7 @@ describe("onstart script & VM helper delivery", () => {
       script.indexOf("restic restore latest --host vast-vm --target /"),
     );
     expect(script).toContain("nix-packages.txt");
+    expect(script).toContain("nix-packages.saved");
 
     const dir = makeTempDir();
     const shFile = join(dir, "onstart.sh");
@@ -1001,5 +1002,42 @@ describe("local tailscale state", () => {
     expect(isTailnetHost("vast-vm", c)).toBe(true);
     expect(isTailnetHost("vast-vm.tail1234.ts.net", c)).toBe(true);
     expect(isTailnetHost("85.12.3.4", c)).toBe(false);
+  });
+});
+
+describe("Nix package list", () => {
+  test("is saved from the profile, and never shrinks before the restore succeeded", () => {
+    const home = makeTempDir();
+    const state = makeTempDir();
+    const saved = join(home, ".local/state/vast-personal/nix-packages.saved");
+    const save = () => {
+      const run = Bun.spawnSync(
+        ["python3", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import vm_helper; vm_helper.save_nix_packages()", dirname(HELPER_PATH)],
+        { env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1", VAST_PERSONAL_VM_HOME: home, VAST_PERSONAL_STATE_DIR: state } },
+      );
+      expect(run.exitCode).toBe(0);
+    };
+    const profile = (...names: string[]) => {
+      mkdirSync(join(home, ".nix-profile"), { recursive: true });
+      const elements = Object.fromEntries(names.map((n) => [n, { originalUrl: "flake:nixpkgs", attrPath: n }]));
+      writeFileSync(join(home, ".nix-profile/manifest.json"), JSON.stringify({ elements }));
+    };
+    const list = () => readFileSync(saved, "utf8");
+
+    profile("gh", "zsh");
+    save();
+    expect(list()).toBe("flake:nixpkgs#gh\nflake:nixpkgs#zsh\n");
+
+    profile("bun");
+    save();
+    expect(list()).toBe("flake:nixpkgs#bun\nflake:nixpkgs#gh\nflake:nixpkgs#zsh\n");
+
+    writeFileSync(join(state, "nix-restored"), "");
+    save();
+    expect(list()).toBe("flake:nixpkgs#bun\n");
+
+    rmSync(join(home, ".nix-profile"), { recursive: true });
+    save();
+    expect(list()).toBe("flake:nixpkgs#bun\n");
   });
 });

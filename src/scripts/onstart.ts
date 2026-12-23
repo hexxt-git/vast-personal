@@ -335,14 +335,25 @@ set_stage "nix_sync"
 if ! command -v nix >/dev/null 2>&1 && [ ! -x /nix/var/nix/profiles/default/bin/nix ]; then
   curl --proto '=https' --tlsv1.2 -sSfL --connect-timeout 15 --max-time 120 --retry 2 --retry-delay 3 https://install.determinate.systems/nix | sh -s -- install linux --no-confirm
 fi
-if [ -f "$VM_HOME/nix-packages.txt" ]; then
-  su - "$VM_USER" -c '
+# Reinstall what the last VM had (saved by the helper) plus the optional hand-written ~/nix-packages.txt
+NIX_RESTORED_FLAG="/var/lib/vast-personal/nix-restored"
+if [ ! -f "$NIX_RESTORED_FLAG" ]; then
+  # One package at a time: a bad entry is reported and never stops the boot
+  if su -s /bin/bash - "$VM_USER" -c '
     [ -f /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ] && . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
-    PKGS=$(grep -Ev "^[[:space:]]*(#|$)" ~/nix-packages.txt || true)
-    if [ -n "$PKGS" ]; then
-      printf "%s\\n" "$PKGS" | xargs -r nix profile install
-    fi
-  '
+    set -f
+    rc=0
+    for pkg in $(grep -shEv "^[[:space:]]*(#|$)" ~/.local/state/vast-personal/nix-packages.saved ~/nix-packages.txt); do
+      nix profile add "$pkg" || { echo "[vast-personal] WARNING: could not install $pkg"; rc=1; }
+    done
+    # gh writes its /nix/store path into git config, which does not exist on a new VM
+    [ -f ~/.gitconfig ] && sed -i "s|!/nix/store/[^ ]*gh[^ ]* auth git-credential|!gh auth git-credential|" ~/.gitconfig
+    exit $rc
+  '; then
+    touch "$NIX_RESTORED_FLAG"
+  else
+    printf '[vast-personal] WARNING: Nix restore incomplete; no saved package will be dropped\\n'
+  fi
 fi
 
 # Start display manager after restore + nix sync so KDE Plasma loads restored ~/.config cleanly
